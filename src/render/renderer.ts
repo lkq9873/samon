@@ -184,7 +184,12 @@ export class Renderer {
 
   setView(view: View): void {
     const v = this.view;
-    if (v.scale === view.scale && v.ox === view.ox && v.oy === view.oy && v.rotated === view.rotated) {
+    if (
+      v.scale === view.scale &&
+      v.ox === view.ox &&
+      v.oy === view.oy &&
+      v.rotated === view.rotated
+    ) {
       return;
     }
     this.view = view;
