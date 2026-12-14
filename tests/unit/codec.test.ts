@@ -285,14 +285,17 @@ describe('text form', () => {
     expect(performance.now() - t0).toBeLessThan(5000);
   });
 
-  it('accepts a deflated payload just under the size limit if it is valid', async () => {
-    // A long but legal log: many resets.
-    const ops: Op[] = Array.from(
-      { length: 3000 },
-      () => ({ type: 'reset', keepStones: true }) as Op,
-    );
+  it('accepts a long log that deflates to next to nothing, if it is valid', async () => {
+    // A long but legal log: thousands of the same small stroke.
+    const ops: Op[] = Array.from({ length: 3000 }, (): Op => ({
+      type: 'rake',
+      tool: { kind: 'rake', tines: 1, spacing: 6 },
+      strokes: [strokeFromPoints([600, 400, 604, 400])],
+    }));
     const raw = encodeOps(ops);
-    const text = 'z' + toBase64Url(new Uint8Array(deflateRawSync(raw)));
+    const deflated = deflateRawSync(raw);
+    expect(deflated.length).toBeLessThan(raw.length / 50);
+    const text = 'z' + toBase64Url(new Uint8Array(deflated));
     expect(await opsFromText(text)).toEqual(ops);
   });
 });

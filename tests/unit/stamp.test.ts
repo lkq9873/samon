@@ -765,6 +765,125 @@ describe('incremental stamping', () => {
   });
 });
 
+describe('the work of a pass', () => {
+  /** A stroke that turns sharply at every sample, on the spot. */
+  function scribble(rnd: () => number, cx: number, cy: number, count: number): number[] {
+    const pts: number[] = [];
+    for (let i = 0; i < count; i++)
+      pts.push(cx + uniform(rnd, -30, 30), cy + uniform(rnd, -30, 30));
+    return drawn(pts);
+  }
+
+  it('is at least the cells written, for any tool and any path, on or off the field', () => {
+    const rnd = rng(31);
+    for (let trial = 0; trial < 12; trial++) {
+      const tool = randomTool(rnd);
+      const closed = trial % 4 === 3;
+      const pts =
+        trial % 3 === 0
+          ? scribble(rnd, uniform(rnd, 0, 400), uniform(rnd, 0, 300), 40)
+          : drawn(
+              ellipse(
+                uniform(rnd, -40, 440),
+                uniform(rnd, -40, 340),
+                uniform(rnd, 5, 160),
+                uniform(rnd, 5, 120),
+                int(rnd, 3, 9),
+              ),
+              closed,
+            );
+      const cf = countingField(400, 300, 0.1);
+      const st = new PathStamper(cf.field, profileFor(tool), pts, closed && trial % 3 !== 0);
+      st.advance(true);
+      let writes = 0;
+      for (const c of cf.writes) writes += c;
+      expect(st.work).toBeGreaterThanOrEqual(writes);
+    }
+  });
+
+  it('is hardly more than the cells written where the path runs straight', () => {
+    for (const tool of [RAKE, WIDE, BOARD]) {
+      const cf = countingField(400, 300, 0.1);
+      const st = new PathStamper(cf.field, profileFor(tool), drawn([40, 150, 360, 150]), false);
+      st.advance(true);
+      let writes = 0;
+      for (const c of cf.writes) writes += c;
+      expect(st.work).toBeGreaterThanOrEqual(writes);
+      expect(st.work).toBeLessThan(writes * 1.15);
+    }
+  });
+
+  it('is the same whether or not there is sand to stamp', () => {
+    const rnd = rng(32);
+    for (let trial = 0; trial < 8; trial++) {
+      const tool = randomTool(rnd);
+      const closed = trial % 2 === 1;
+      const pts = drawn(ellipse(200, 150, uniform(rnd, 20, 260), uniform(rnd, 20, 200), 7), closed);
+      const ff = fakeField(400, 300, 0.1);
+      const real = new PathStamper(ff.field, profileFor(tool), pts, closed);
+      real.advance(true);
+      const dry = new PathStamper(null, profileFor(tool), pts, closed, 400, 300);
+      dry.advance(true);
+      expect(dry.work).toBe(real.work);
+      expect(dry.stamped).toBe(real.stamped);
+      expect(dry.done(true)).toBe(true);
+    }
+  });
+
+  it('counts a segment that misses the field for next to nothing', () => {
+    const p = profileFor(BOARD);
+    const far = new PathStamper(
+      null,
+      p,
+      buildPath([-500, -300, -100, -300], false),
+      false,
+      400,
+      300,
+    );
+    far.advance(true);
+    const segments = 400 / 12.5;
+    expect(far.work).toBeCloseTo(segments * 2 * p.half, 6);
+    const on = new PathStamper(null, p, buildPath([0, 100, 400, 100], false), false, 400, 300);
+    on.advance(true);
+    expect(on.work).toBeGreaterThan(400 * 2 * p.half);
+  });
+
+  it('advance(true, length, work) stops for the work, and the sand is the same in the end', () => {
+    const rnd = rng(33);
+    for (const tool of [WIDE, BOARD]) {
+      const pts = scribble(rnd, 200, 150, 120);
+      const whole = fakeField(400, 300, 0.1);
+      const one = new PathStamper(whole.field, profileFor(tool), pts, false);
+      one.advance(true);
+      const perSegment = one.work / ((pts.length >> 1) - 1);
+
+      const parts = fakeField(400, 300, 0.1);
+      const st = new PathStamper(parts.field, profileFor(tool), pts, false);
+      const limit = perSegment * 5;
+      let calls = 0;
+      let covered = 0;
+      while (!st.done(true)) {
+        const before = st.work;
+        const c = st.advance(true, Infinity, limit);
+        expect(c).toBeGreaterThan(0);
+        covered += c;
+        // It stops at the first segment that takes it past the limit.
+        expect(st.work - before).toBeLessThan(limit + perSegment * 8);
+        calls++;
+      }
+      expect(calls).toBeGreaterThan(10);
+      expect(covered).toBeCloseTo(pathLength(pts, false), 6);
+      expect(st.work).toBe(one.work);
+      expectBitEqual(parts.sand, whole.sand, 'sand');
+      // No work allowed: no progress, and no harm.
+      const none = new PathStamper(parts.field, profileFor(tool), pts, false);
+      expect(none.advance(true, Infinity, 0)).toBe(0);
+      expect(none.work).toBe(0);
+      expectBitEqual(parts.sand, whole.sand, 'sand');
+    }
+  });
+});
+
 describe('strokes at and beyond the edges', () => {
   it('only write within the tool’s reach, never wrap rows, and touch() covers every write', () => {
     const rnd = rng(10);

@@ -166,6 +166,28 @@ function mossMargin(s: Shape, a: number): number {
   return s.mossBase * Math.max(m, 0.35);
 }
 
+/** The outline is never further out than this (see `outline`: 1 plus the largest harmonics). */
+const OUTLINE_MAX = 1.26;
+/** Normals are baked a little way past the rim (rho = 1). */
+const NORMAL_RIM = 1.12;
+/** The moss's edge wobbles by less than this many units either way. */
+const MOSS_WOBBLE = 6;
+/** The moss fringe is never wider than this many times its base (see `mossMargin`). */
+const MOSS_MARGIN_MAX = 1.9;
+
+/**
+ * How far the stone-local offset (lx, ly) is from the centre, as a fraction
+ * of the way to the outline: under 1 on the rock. Offsets clearly beyond
+ * NORMAL_RIM are not worked out exactly — they only need to say so.
+ */
+function rhoAt(s: Shape, lx: number, ly: number): number {
+  const qx = lx / (s.size * s.ex);
+  const qy = ly / (s.size * s.ey);
+  const r = Math.hypot(qx, qy);
+  if (r > NORMAL_RIM * OUTLINE_MAX + 0.01) return r;
+  return r / outline(s, Math.atan2(qy, qx));
+}
+
 /**
  * Raw rock surface at stone-local offset (lx, ly), before normalising its
  * height. `rho` beyond 1 is clamped so normals can be sampled just past the
@@ -220,20 +242,24 @@ export function stoneSprite(stone: Stone): StoneSprite {
   return sprite;
 }
 
+/** Half extent of the square a stone's sprite covers, in cells. */
+function spriteExtent(s: Shape): number {
+  return Math.ceil(s.size * s.ex * 1.3 + s.mossBase * 1.9 + 6);
+}
+
 function buildSprite(stone: Stone): StoneSprite {
   const s = shapeOf(stone);
-  const reach = s.size * s.ex * 1.3 + s.mossBase * 1.9 + 6;
-  const ext = Math.ceil(reach);
+  const ext = spriteExtent(s);
   const side = ext * 2 + 1;
   const n = side * side;
 
-  // Sample the rock on a grid padded by one cell so normals can use central
-  // differences everywhere.
+  // The rock is sampled on a grid padded by one cell, so that normals can use
+  // central differences everywhere. Most of the grid is bare sand or moss:
+  // first find where the rock is, then work out its surface only there and
+  // one cell around (for the normals).
   const pad = side + 2;
-  const raw = new Float32Array(pad * pad);
   const rhoGrid = new Float32Array(pad * pad);
-  const rhoOut = new Float64Array(1);
-  let rawMax = 1e-6;
+  const wanted = new Uint8Array(pad * pad);
   for (let j = 0; j < pad; j++) {
     const wy = j - 1 - ext;
     for (let i = 0; i < pad; i++) {
@@ -241,15 +267,36 @@ function buildSprite(stone: Stone): StoneSprite {
       // World offset → stone-local frame.
       const lx = wx * s.cos + wy * s.sin;
       const ly = -wx * s.sin + wy * s.cos;
-      const z = rawRock(s, lx, ly, rhoOut);
       const k = j * pad + i;
-      rhoGrid[k] = rhoOut[0];
+      const rho = (rhoGrid[k] = rhoAt(s, lx, ly));
+      if (rhoGrid[k] < NORMAL_RIM || rho < 1) {
+        wanted[k] = 1;
+        if (i > 0) wanted[k - 1] = 1;
+        if (i < pad - 1) wanted[k + 1] = 1;
+        if (j > 0) wanted[k - pad] = 1;
+        if (j < pad - 1) wanted[k + pad] = 1;
+      }
+    }
+  }
+  const raw = new Float32Array(pad * pad);
+  const rhoOut = new Float64Array(1);
+  let rawMax = 1e-6;
+  for (let j = 0; j < pad; j++) {
+    const wy = j - 1 - ext;
+    for (let i = 0; i < pad; i++) {
+      const k = j * pad + i;
+      if (!wanted[k]) continue;
+      const wx = i - 1 - ext;
+      const lx = wx * s.cos + wy * s.sin;
+      const ly = -wx * s.sin + wy * s.cos;
+      const z = rawRock(s, lx, ly, rhoOut);
       raw[k] = z;
       if (rhoOut[0] < 1 && z > rawMax) rawMax = z;
     }
   }
   const scale = s.height / rawMax;
 
+  const mossReach = s.mossBase * MOSS_MARGIN_MAX + MOSS_WOBBLE;
   const rockH = new Float32Array(n).fill(NO_ROCK);
   const nx = new Int8Array(n);
   const ny = new Int8Array(n);
@@ -266,7 +313,7 @@ function buildSprite(stone: Stone): StoneSprite {
       const pk = (j + 1) * pad + (i + 1);
       const rho = rhoGrid[pk];
 
-      if (rho < 1.12) {
+      if (rho < NORMAL_RIM) {
         const dzdx = (raw[pk + 1] - raw[pk - 1]) * 0.5 * scale;
         const dzdy = (raw[pk + pad] - raw[pk - pad]) * 0.5 * scale;
         const inv = 1 / Math.hypot(dzdx, dzdy, 1);
@@ -284,10 +331,17 @@ function buildSprite(stone: Stone): StoneSprite {
       if (s.mossBase > 0) {
         const lx = wx * s.cos + wy * s.sin;
         const ly = -wx * s.sin + wy * s.cos;
-        const a = Math.atan2(ly, lx);
         const dist = Math.hypot(lx, ly);
+        // Most cells are too far out for any wobble of the moss's edge to
+        // reach. A cheap bound on where that edge can be settles the bulk of
+        // them: the rock ends within OUTLINE_MAX of its ellipse.
+        const ellipse = dist / Math.hypot(lx / (s.size * s.ex), ly / (s.size * s.ey));
+        if (OUTLINE_MAX * ellipse + mossReach - dist <= 0) continue;
+        const a = Math.atan2(ly, lx);
+        const edge = rockRadius(s, a) + mossMargin(s, a);
+        if (edge + MOSS_WOBBLE - dist <= 0) continue;
         const wobble = (fbm(wx * 0.11 + 3.3, wy * 0.11 - 7.1, s.seed + 21, 3) - 0.5) * 11;
-        const inside = rockRadius(s, a) + mossMargin(s, a) + wobble - dist;
+        const inside = edge + wobble - dist;
         if (inside > 0) {
           moss[k] = Math.round(smoothstep(0, 2.6, inside) * 255);
           const cushion = fbm(wx * 0.19 - 1.7, wy * 0.19 + 5.9, s.seed + 23, 3) - 0.5;
@@ -334,9 +388,12 @@ export function islandOutline(stone: Stone, samples: number): Float64Array {
   return out;
 }
 
-/** Bounding half-extent of everything the stone draws, in cells. */
+/**
+ * Bounding half-extent of everything the stone draws, in cells. Known from
+ * the stone's shape alone: nothing is rasterised.
+ */
 export function stoneExtent(stone: Stone): number {
-  return stoneSprite(stone).ext;
+  return spriteCache.get(spriteKey(stone))?.ext ?? spriteExtent(shapeOf(stone));
 }
 
 export function cloneStone(s: Stone): Stone {

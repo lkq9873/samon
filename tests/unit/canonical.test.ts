@@ -11,9 +11,10 @@ import {
   encodedSize,
   measureOps,
   strokeFromPoints,
+  strokePath,
 } from '../../src/core/ops';
 import type { Op, Stroke } from '../../src/core/ops';
-import { buildPath } from '../../src/core/path';
+import { buildPath, pathLength } from '../../src/core/path';
 import { PathStamper, canonicalTool, profileFor, toolWidth } from '../../src/core/stamp';
 import type { Tool } from '../../src/core/stamp';
 import { STONE_MAX_ID, sanitizeStone } from '../../src/core/stones';
@@ -332,35 +333,78 @@ function boardPasses(count: number): Op[] {
 }
 
 describe('measureOps', () => {
-  it('sums control-polygon length plus one tool width, times the tool width', () => {
-    const ops: Op[] = [
-      {
-        type: 'rake',
-        tool: { kind: 'rake', tines: 3, spacing: 10 }, // 40 wide
-        strokes: [
-          strokeFromPoints([0, 0, 30, 40, 30, 100]), // 50 + 60
-          strokeFromPoints([0, 0, 30, 0, 30, 40], true), // 30 + 40 + 50
-        ],
-      },
-      {
-        type: 'addStone',
-        stone: { id: 1, x: 5, y: 5, size: 30, rot: 0, seed: 0, kind: 0, moss: 0 },
-      },
-    ];
-    expect(measureOps(ops)).toEqual({
-      ops: 2,
-      points: 6,
-      work: (110 + 40) * 40 + (120 + 40) * 40,
-    });
+  const tool: Tool = { kind: 'rake', tines: 3, spacing: 10 };
+  const width = toolWidth(tool); // 40
+  const stone: Op = {
+    type: 'addStone',
+    stone: { id: 1, x: 5, y: 5, size: 30, rot: 0, seed: 0, kind: 0, moss: 0 },
+  };
+
+  it('counts ops, control points and the cells the strokes sweep', () => {
+    // Straight: every segment of the path sweeps its own slab, as wide as the
+    // tool, and is charged one unit of length besides.
+    const straight = strokeFromPoints([100, 100, 400, 100]);
+    const segments = (strokePath(straight).length >> 1) - 1;
+    expect(segments).toBe(16);
+    const m = measureOps([{ type: 'rake', tool, strokes: [straight] }, stone]);
+    expect(m.ops).toBe(2);
+    expect(m.points).toBe(2);
+    expect(m.work).toBeCloseTo((300 + segments) * width, 1);
+  });
+
+  it('counts a bend for what it sweeps, and a stroke for each time it is made', () => {
+    const bent = strokeFromPoints([100, 100, 400, 100, 400, 300]);
+    const loop = strokeFromPoints([600, 300, 700, 300, 700, 400], true);
+    const along = (st: Stroke): number => {
+      const path = strokePath(st);
+      return (pathLength(path, st.closed) + (path.length >> 1) - (st.closed ? 0 : 1)) * width;
+    };
+    const one = (st: Stroke): number => measureOps([{ type: 'rake', tool, strokes: [st] }]).work;
+    // Where the path turns, the slabs on either side of the turn each reach
+    // round the outside of it: half a tool width for every radian. The curve
+    // through three points turns a little more than the corner it rounds.
+    const perRadian = (width / 2) * width;
+    const turned = (st: Stroke): number => (one(st) - along(st)) / perRadian;
+    expect(turned(bent)).toBeGreaterThan(Math.PI / 2);
+    expect(turned(bent)).toBeLessThan((Math.PI / 2) * 1.5);
+    // A loop turns all the way round.
+    expect(turned(loop)).toBeGreaterThan(Math.PI * 2);
+    expect(turned(loop)).toBeLessThan(Math.PI * 2 * 1.5);
+    const both = measureOps([{ type: 'rake', tool, strokes: [bent, loop, bent] }, stone]);
+    expect(both.points).toBe(9);
+    expect(both.work).toBeCloseTo(2 * one(bent) + one(loop), 6);
   });
 
   it('decodeOps accepts a log at the work limit and rejects one just past it', () => {
-    // Each pass: (1200 + 240) × 240 = 345 600.
+    // Each pass: 64 segments, 1200 long in all, 240 wide.
     const per = measureOps(boardPasses(1)).work;
-    expect(per).toBe(345_600);
+    expect(per).toBeCloseTo((1200 + 64) * 240, 0);
     const most = Math.floor(MAX_WORK / per);
+    expect(most).toBe(988);
     expect(decodeOps(encodeOps(boardPasses(most)))).toHaveLength(most);
     expect(() => decodeOps(encodeOps(boardPasses(most + 1)))).toThrow(GardenFormatError);
+  });
+
+  it('decodeOps counts every levelling of the bed', () => {
+    const bed = FIELD_W * FIELD_H;
+    const resets = (n: number): Op[] =>
+      Array.from({ length: n }, (_, i): Op => ({ type: 'reset', keepStones: i % 2 === 0 }));
+    const most = Math.floor(MAX_WORK / bed);
+    expect(measureOps(resets(3)).work).toBe(3 * bed);
+    expect(decodeOps(encodeOps(resets(most)))).toHaveLength(most);
+    expect(() => decodeOps(encodeOps(resets(most + 1)))).toThrow(GardenFormatError);
+    // A fresh rake levels the bed as well.
+    const fresh = (n: number): Op[] =>
+      Array.from({ length: n }, (): Op => ({
+        type: 'rake',
+        tool,
+        strokes: [strokeFromPoints([100, 100, 104, 100])],
+        fresh: true,
+      }));
+    expect(measureOps(fresh(1)).work).toBeGreaterThan(bed);
+    expect(measureOps(fresh(1)).work).toBeLessThan(bed + 1000);
+    expect(decodeOps(encodeOps(fresh(most)))).toHaveLength(most);
+    expect(() => decodeOps(encodeOps(fresh(most + 1)))).toThrow(GardenFormatError);
   });
 });
 

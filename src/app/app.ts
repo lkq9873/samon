@@ -9,14 +9,13 @@ import { FIELD_H, FIELD_W, MAX_STONES } from '../core/constants';
 import { Garden } from '../core/garden';
 import type { LiveStroke, Replay } from '../core/garden';
 import { clamp, TAU } from '../core/math';
-import { canAppend, compactOps, hasRoom } from '../core/ops';
+import { canAppend, compactOps, hasRoom, withinLimits } from '../core/ops';
 import type { Op } from '../core/ops';
 import { linesPattern, ringsPattern, wavesPattern } from '../core/patterns';
 import type { Rake } from '../core/patterns';
 import { PRESETS } from '../core/presets';
 import { RAKE_MAX_TINES, RAKE_MIN_TINES, toolWidth } from '../core/stamp';
 import type { Tool } from '../core/stamp';
-import { cloneStone } from '../core/stones';
 import type { Stone, StoneKind } from '../core/stones';
 import { Renderer } from '../render/renderer';
 import { hourNow, lightingAt } from '../render/sky';
@@ -32,6 +31,7 @@ import type { Lang } from '../ui/i18n';
 import { Overlay, ringRadius } from '../ui/overlay';
 import type { OverlayScene, ToolMark } from '../ui/overlay';
 import {
+  keepUnreadable,
   loadBackupText,
   loadGardenText,
   loadSettings,
@@ -62,11 +62,10 @@ interface ActiveStroke {
 /** A stone being moved or turned. */
 interface StoneDrag {
   kind: 'move' | 'turn';
-  original: Stone;
+  id: number;
   /** Move: offset from pointer to stone centre. Turn: offset from pointer angle to stone angle. */
   dx: number;
   dy: number;
-  changed: boolean;
 }
 
 /** An animation of operations being carried out. */
@@ -99,9 +98,11 @@ const NARROW = 700;
 const MAX_PIXELS = 8.4e6;
 /** Longest the page may pause to finish an animation on the spot, in milliseconds. */
 const FINISH_BUDGET = 120;
-/** While a garden is hurried onto the sand: work per frame, and time between redraws (ms). */
+/** While a garden is hurried onto the sand: time spent on it per frame, and between redraws (ms). */
 const HURRY_SLICE = 12;
 const HURRY_REDRAW = 160;
+/** The most cells swept between two looks at the clock, while hurrying. */
+const HURRY_WORK = 200_000;
 /** How long a rake's string is, in CSS pixels, by pointer type. */
 const LAG: Record<string, number> = { mouse: 11, pen: 8, touch: 17 };
 
@@ -132,15 +133,14 @@ export class App {
   private stroke: ActiveStroke | null = null;
   private drag: StoneDrag | null = null;
   private selected: number | null = null;
-  /** Stone being changed with a slider, as it was before the change began. */
-  private editing: Stone | null = null;
   private hover: { x: number; y: number } | null = null;
   /** Direction the tool last travelled, world radians. */
   private toolAngle = 1.05;
 
   private run: Run | null = null;
-  /** What to do once the animation in progress has ended (see `whenSettled`). */
-  private pending: (() => void) | null = null;
+  /** What to do, in order, once nothing is animating any more (see `whenSettled`). */
+  private pending: (() => void)[] = [];
+  private settling = false;
   private frameId = 0;
   private lastFrame = 0;
   private lastDraw = 0;
@@ -183,25 +183,42 @@ export class App {
 
   // ── Start-up ─────────────────────────────────────────────────────────
 
+  /**
+   * Put the first garden on the sand. Until it has begun to appear the garden
+   * takes no input, and whatever is asked of it waits (see `finishRun`).
+   */
   private async openInitial(): Promise<void> {
     try {
       await this.openFirstGarden();
     } finally {
       this.booted = true;
+      this.settle();
+      this.requestFrame();
     }
   }
 
   private async openFirstGarden(): Promise<void> {
     const shared = readHash();
-    if (shared && (await this.openShared(shared))) return;
+    if (shared) {
+      const ops = await this.readShared(shared);
+      if (ops) {
+        this.showShared(ops);
+        return;
+      }
+    }
     const saved = loadGardenText();
     if (saved !== null) {
+      let ops: Op[] | null = null;
       try {
-        const ops = await opsFromText(saved);
+        ops = await opsFromText(saved);
+      } catch {
+        // Not a garden this version can read. It is about to be replaced:
+        // keep it aside rather than lose it for good.
+        keepUnreadable(saved);
+      }
+      if (ops) {
         this.startRun(this.garden.replay(ops), {});
         return;
-      } catch {
-        // Unreadable saved data: fall through to a fresh start.
       }
     }
     // First visit: the garden rakes itself while the visitor watches.
@@ -217,32 +234,41 @@ export class App {
     });
   }
 
-  /** Show the garden carried by a share link. Returns false if it cannot be read. */
-  private async openShared(text: string): Promise<boolean> {
-    let ops: Op[];
+  /** The garden a share link carries, or null (and a word to the visitor) if it cannot be read. */
+  private async readShared(text: string): Promise<Op[] | null> {
     try {
-      ops = await opsFromText(text);
+      return await opsFromText(text);
     } catch (err) {
       if (!(err instanceof GardenFormatError)) console.error(err);
       history.replaceState(null, '', location.pathname + location.search);
       this.ui.toast('badLink', { duration: 6000 });
-      return false;
+      return null;
     }
-    this.whenSettled(() => {
-      this.saveSync(); // the visitor's own garden, before another takes its place
-      this.select(null);
-      this.visiting = true;
-      const replay = this.garden.replay(ops);
-      this.startRun(replay, {
-        seconds: prefersReducedMotion() ? undefined : clamp(replay.total / 2600, 3, 24),
-        banner: true,
-        onDone: () => {
-          this.audio.chime();
-          this.ui.toast('sharedGarden', { duration: 5000 });
-        },
-      });
+  }
+
+  /** Put a shared garden on the sand; the visitor's own is saved first, and kept. */
+  private showShared(ops: Op[]): void {
+    this.saveSync();
+    this.select(null);
+    this.visiting = true;
+    const replay = this.garden.replay(ops);
+    this.startRun(replay, {
+      seconds: prefersReducedMotion() ? undefined : clamp(replay.total / 2600, 3, 24),
+      banner: true,
+      onDone: () => {
+        this.audio.chime();
+        this.ui.toast('sharedGarden', { duration: 5000 });
+      },
     });
-    return true;
+  }
+
+  /** A share link was followed while the app was open. */
+  private async openShared(text: string): Promise<void> {
+    const ops = await this.readShared(text);
+    if (!ops) return;
+    // Whatever the pointer was doing belongs to the garden that is leaving.
+    this.endGesture();
+    this.whenSettled(() => this.showShared(ops));
   }
 
   private listen(): void {
@@ -383,14 +409,28 @@ export class App {
   private async saveSoon(): Promise<void> {
     if (!this.unsaved || this.garden.isBusy || this.visiting) return;
     const revision = this.garden.revision;
-    const text = await opsToText(compactOps(this.garden.ops));
+    const ops = this.savable();
+    if (!ops) return;
+    const text = await opsToText(ops);
     if (revision !== this.garden.revision) return; // changed meanwhile; a newer save is queued
     if (saveGardenText(text)) this.unsaved = false;
   }
 
   private saveSync(): void {
     if (!this.unsaved || this.garden.isBusy || this.visiting) return;
-    if (saveGardenText(opsToTextSync(compactOps(this.garden.ops)))) this.unsaved = false;
+    const ops = this.savable();
+    if (ops && saveGardenText(opsToTextSync(ops))) this.unsaved = false;
+  }
+
+  /**
+   * The garden's log as it is saved — or null if it could not be read back.
+   * Everything that adds to a garden checks first that it will fit, so that
+   * does not happen; if it ever did, the last garden that can be read is
+   * worth more than one that cannot.
+   */
+  private savable(): Op[] | null {
+    const ops = compactOps(this.garden.ops);
+    return withinLimits(ops) ? ops : null;
   }
 
   // ── Animated operations ──────────────────────────────────────────────
@@ -419,14 +459,17 @@ export class App {
     if (run.speed === Infinity) {
       // No animation wanted: do as much as fits in a frame and stay responsive.
       const until = performance.now() + HURRY_SLICE;
-      while (!run.replay.done && performance.now() < until) run.replay.step(900);
+      while (!run.replay.done && performance.now() < until) run.replay.step(900, HURRY_WORK);
     } else {
       run.replay.step(run.speed * dt);
       const pose = run.replay.pose;
       if (pose) this.audio.rake(Math.min(run.speed, 900) * 0.6, toolWidth(pose.tool));
     }
     if (run.banner) this.ui.progress(run.replay.progress / run.replay.total);
-    if (run.replay.done) this.endRun();
+    if (run.replay.done) {
+      this.endRun();
+      this.settle();
+    }
   }
 
   private endRun(): void {
@@ -437,9 +480,6 @@ export class App {
     this.audio.rakeEnd();
     run.onDone?.();
     this.syncUi();
-    const pending = this.pending;
-    this.pending = null;
-    pending?.();
   }
 
   /** Stop animating and get the rest done quickly (still spread over frames). */
@@ -455,12 +495,14 @@ export class App {
    * Complete any animation right now, so the garden can be changed. A garden
    * too large to finish without a noticeable pause is hurried along instead,
    * and false is returned: the caller gives way, or waits with `whenSettled`.
+   * The same goes for the moments before the first garden is there at all.
    */
   private finishRun(): boolean {
+    if (!this.booted) return false;
     const run = this.run;
     if (!run) return true;
     const until = performance.now() + FINISH_BUDGET;
-    while (!run.replay.done && performance.now() < until) run.replay.step(1500);
+    while (!run.replay.done && performance.now() < until) run.replay.step(1500, HURRY_WORK);
     if (!run.replay.done) {
       this.skipRun();
       return false;
@@ -472,11 +514,32 @@ export class App {
 
   /**
    * Carry out `action` once nothing is animating — at once if the animation
-   * can be finished on the spot. Only the latest request is kept waiting.
+   * can be finished on the spot. Requests wait their turn: each is carried
+   * out, in the order they were made, once whatever came before has settled.
    */
   private whenSettled(action: () => void): void {
-    if (this.finishRun()) action();
-    else this.pending = action;
+    this.pending.push(action);
+    this.settle();
+  }
+
+  /** Carry out what is waiting, for as long as nothing is left animating. */
+  private settle(): void {
+    if (this.settling) return;
+    this.settling = true;
+    try {
+      while (this.pending.length > 0 && this.finishRun()) this.pending.shift()!();
+    } finally {
+      this.settling = false;
+    }
+  }
+
+  /**
+   * True if nothing is animating and nothing is waiting — after finishing on
+   * the spot whatever can be. For changes that give way rather than wait.
+   */
+  private settled(): boolean {
+    this.settle();
+    return this.pending.length === 0 && this.finishRun();
   }
 
   // ── Pointer input ────────────────────────────────────────────────────
@@ -500,6 +563,7 @@ export class App {
   private onPointerDown = (e: PointerEvent): void => {
     if (e.button !== 0 || !e.isPrimary || this.pointer !== null) return;
     this.unlockAudio();
+    if (!this.booted) return;
     if (this.run) {
       this.skipRun();
       return;
@@ -540,9 +604,10 @@ export class App {
     this.requestFrame();
   };
 
-  private onPointerUp = (e: PointerEvent): void => {
-    if (e.pointerId !== this.pointer) return;
-    this.releasePointer(e.pointerId);
+  /** End whatever the pointer is doing, as if it had been lifted. */
+  private endGesture(): void {
+    if (this.pointer === null) return;
+    this.releasePointer(this.pointer);
     if (this.stroke) {
       const s = this.stroke;
       this.stroke = null;
@@ -551,10 +616,15 @@ export class App {
       else s.live.cancel();
     }
     if (this.drag) {
-      const d = this.drag;
       this.drag = null;
-      if (d.changed) this.garden.commitStone(d.original);
+      this.garden.commitStone();
     }
+    this.requestFrame();
+  }
+
+  private onPointerUp = (e: PointerEvent): void => {
+    if (e.pointerId !== this.pointer) return;
+    this.endGesture();
     if (e.pointerType !== 'touch' && e.type === 'pointerup') {
       const [x, y] = this.toWorld(e);
       this.hover = { x, y };
@@ -629,7 +699,6 @@ export class App {
   private select(id: number | null): void {
     if (id === this.selected) return;
     this.selected = id;
-    this.editing = null;
     if (id !== null) this.hintOnce('stoneSelected');
     this.syncUi();
     this.requestFrame();
@@ -662,10 +731,9 @@ export class App {
       const pointerAngle = Math.atan2(y - (current.y + 0.5), x - (current.x + 0.5));
       this.drag = {
         kind: 'turn',
-        original: cloneStone(current),
+        id: current.id,
         dx: (current.rot / 256) * TAU - pointerAngle,
         dy: 0,
-        changed: false,
       };
       return;
     }
@@ -674,10 +742,9 @@ export class App {
       this.select(hit.id);
       this.drag = {
         kind: 'move',
-        original: cloneStone(hit),
+        id: hit.id,
         dx: hit.x - x,
         dy: hit.y - y,
-        changed: false,
       };
       return;
     }
@@ -689,7 +756,6 @@ export class App {
       this.ui.toast('stonesFull', { vars: { n: MAX_STONES } });
       return;
     }
-    this.adopt();
     const s = this.settings;
     const stone: Stone = {
       id: this.garden.nextStoneId(),
@@ -701,7 +767,13 @@ export class App {
       kind: s.stoneKind,
       moss: s.stoneMoss,
     };
-    this.garden.apply({ type: 'addStone', stone });
+    const op: Op = { type: 'addStone', stone };
+    if (!this.fits(op)) {
+      this.ui.toast('full');
+      return;
+    }
+    this.adopt();
+    this.garden.apply(op);
     this.audio.stone(stone.size);
     this.select(stone.id);
     const placed = this.garden.stoneById(stone.id);
@@ -709,10 +781,9 @@ export class App {
       // Keep hold of it: dragging on adjusts where it sits.
       this.drag = {
         kind: 'move',
-        original: cloneStone(placed),
+        id: placed.id,
         dx: placed.x - x,
         dy: placed.y - y,
-        changed: false,
       };
     }
   }
@@ -720,7 +791,7 @@ export class App {
   private stoneMove(x: number, y: number): void {
     const d = this.drag;
     if (!d) return;
-    const stone = this.garden.stoneById(d.original.id);
+    const stone = this.garden.stoneById(d.id);
     if (!stone) return;
     if (d.kind === 'move') {
       const nx = clamp(Math.round(x + d.dx), 0, FIELD_W - 1);
@@ -735,7 +806,6 @@ export class App {
       this.adopt();
       this.garden.previewStone({ ...stone, rot });
     }
-    d.changed = true;
   }
 
   private setStone(
@@ -748,21 +818,11 @@ export class App {
     if (change.moss !== undefined) s.stoneMoss = change.moss;
     saveSettings(s);
     const stone = this.selectedStone();
-    if (stone && !this.garden.isBusy) {
+    // Not while the pointer holds a stone or a rake: one change at a time.
+    if (stone && !this.garden.isBusy && this.pointer === null) {
       this.adopt();
-      this.editing ??= cloneStone(stone);
       this.garden.previewStone({ ...stone, ...change });
-      if (commit) {
-        const original = this.editing;
-        this.editing = null;
-        const now = this.garden.stoneById(original.id);
-        const same =
-          now &&
-          now.kind === original.kind &&
-          now.size === original.size &&
-          now.moss === original.moss;
-        if (!same) this.garden.commitStone(original);
-      }
+      if (commit) this.garden.commitStone();
     }
     this.syncUi();
     this.requestFrame();
@@ -770,17 +830,16 @@ export class App {
 
   private rerollStone(): void {
     const stone = this.selectedStone();
-    if (!stone || this.garden.isBusy) return;
+    if (!stone || this.garden.isBusy || this.pointer !== null) return;
     this.adopt();
-    const original = cloneStone(stone);
     this.garden.previewStone({ ...stone, seed: Math.floor(Math.random() * 65536) });
-    this.garden.commitStone(original);
+    this.garden.commitStone();
     this.requestFrame();
   }
 
   private removeStone(): void {
     const stone = this.selectedStone();
-    if (!stone || this.garden.isBusy) return;
+    if (!stone || this.garden.isBusy || this.pointer !== null) return;
     this.adopt();
     this.garden.apply({ type: 'removeStone', id: stone.id });
     this.audio.stone(stone.size * 0.6);
@@ -936,13 +995,13 @@ export class App {
   }
 
   private undo(): void {
-    if (this.pointer !== null || !this.finishRun()) return;
+    if (this.pointer !== null || !this.settled()) return;
     if (this.garden.undo()) this.adopt();
     this.requestFrame();
   }
 
   private redo(): void {
-    if (this.pointer !== null || !this.finishRun()) return;
+    if (this.pointer !== null || !this.settled()) return;
     if (this.garden.redo()) this.adopt();
     this.requestFrame();
   }
@@ -1198,6 +1257,7 @@ export class App {
       this.syncUi();
       return;
     }
+    this.endGesture();
     this.whenSettled(() => {
       this.select(null);
       // Swap: the garden being replaced becomes the one that can be brought back.
@@ -1287,6 +1347,7 @@ export class App {
       view: () => this.view,
       toScreen: (x, y) => worldToScreen(this.view, x, y),
       idle: () => this.booted && !this.run && this.pointer === null,
+      visiting: () => this.visiting,
     };
   }
 }
@@ -1298,4 +1359,6 @@ export interface DebugHandle {
   toScreen(x: number, y: number): [number, number];
   /** True once the first garden is on the sand and nothing is animating. */
   idle(): boolean;
+  /** True while the garden on the sand is one that was shared, not yet the visitor's own. */
+  visiting(): boolean;
 }

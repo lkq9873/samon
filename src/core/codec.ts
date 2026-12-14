@@ -36,7 +36,7 @@ import {
   MAX_DECODED_BYTES,
   MAX_OPS,
   MAX_POINTS_PER_STROKE,
-  MAX_STONE_ADDS,
+  MAX_STONE_OPS,
   MAX_STROKES_PER_OP,
   MAX_TOTAL_POINTS,
   MAX_OP_WORK,
@@ -258,16 +258,19 @@ export function decodeOps(bytes: Uint8Array): Op[] {
 
   const ops: Op[] = [];
   let totalPoints = 0;
-  let stoneAdds = 0;
+  let stoneOps = 0;
   let work = 0;
   const push = (op: Op): void => {
     const c = canonicalOp(op);
     // Summed op by op, exactly as measureOps does.
-    const w = opWork(c);
+    const w = opWork(c, MAX_OP_WORK);
     if (w > MAX_OP_WORK) throw new GardenFormatError('operation too large');
     work += w;
     if (work > MAX_WORK) throw new GardenFormatError('too much work');
     ops.push(c);
+  };
+  const stone = (): void => {
+    if (++stoneOps > MAX_STONE_OPS) throw new GardenFormatError('too many stone operations');
   };
   while (!r.eof) {
     if (ops.length >= MAX_OPS) throw new GardenFormatError('too many operations');
@@ -300,13 +303,15 @@ export function decodeOps(bytes: Uint8Array): Op[] {
         break;
       }
       case TAG_ADD_STONE:
-        if (++stoneAdds > MAX_STONE_ADDS) throw new GardenFormatError('too many stones');
+        stone();
         push({ type: 'addStone', stone: readStone(r) });
         break;
       case TAG_EDIT_STONE:
+        stone();
         push({ type: 'editStone', stone: readStone(r) });
         break;
       case TAG_REMOVE_STONE:
+        stone();
         push({ type: 'removeStone', id: r.varuint() });
         break;
       case TAG_RESET:

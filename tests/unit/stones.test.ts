@@ -83,6 +83,33 @@ describe('stone sprites', () => {
   });
 });
 
+describe('stoneExtent', () => {
+  it('is known from the shape alone, and is what the sprite turns out to span', () => {
+    const rnd = rng(41);
+    for (let t = 0; t < 40; t++) {
+      // Seeds no other test uses, so the sprite cannot be in the cache yet.
+      const s: Stone = { ...randomStone(rnd, t), seed: 50_000 + t };
+      const before = stoneExtent(s);
+      expect(stoneExtent({ ...s, id: 9, x: 0, y: 0 })).toBe(before);
+      const sp = stoneSprite(s);
+      expect(before).toBe(sp.ext);
+      expect(stoneExtent(s)).toBe(sp.ext);
+    }
+  });
+
+  it('costs next to nothing, even for the largest stones', () => {
+    // Drawing one of these takes a tenth of a second; a log may reshape a
+    // stone hundreds of times before anyone looks at it.
+    const t0 = performance.now();
+    let sum = 0;
+    for (let seed = 0; seed < 2000; seed++) {
+      sum += stoneExtent({ ...base, size: STONE_MAX_SIZE, moss: MOSS_MAX, seed: 20_000 + seed });
+    }
+    expect(performance.now() - t0).toBeLessThan(1000);
+    expect(sum).toBeGreaterThan(2000 * STONE_MAX_SIZE);
+  });
+});
+
 describe('stoneHit', () => {
   it('agrees with the sprite footprint', () => {
     const sp = stoneSprite(base);

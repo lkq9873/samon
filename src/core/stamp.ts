@@ -62,6 +62,11 @@ const EDGE = 1e-6;
 const SAME_PASS = 3;
 /** …and is making a new pass once it has travelled this many. */
 const NEW_PASS = 6;
+/**
+ * What a segment costs to sweep however short it is, as a length of path: the
+ * rows it sets up across the width of the tool (see `PathStamper.work`).
+ */
+const SEGMENT_OVERHEAD = 1;
 
 export interface Profile {
   /** Half width of everything the tool disturbs, in units. */
@@ -284,6 +289,14 @@ export class PathStamper {
   private next = 0;
   /** Arc length stamped so far, in units. */
   stamped = 0;
+  /**
+   * What the stamping so far has cost, in cells: each segment sweeps the slab
+   * beside it and its share of the bends at either end, and takes a little
+   * work however short it is. Segments that miss the field cost only that
+   * little. This, not the length of a path, is what takes time: a wide tool
+   * turning on the spot sweeps its whole reach again at every turn.
+   */
+  work = 0;
   /** The distinct points of the path seen so far. */
   private readonly xs: number[] = [];
   private readonly ys: number[] = [];
@@ -295,22 +308,33 @@ export class PathStamper {
   private sealed = false;
   private readonly c0: Corner = { mx: 0, my: 0, on: false, reach: 0 };
   private readonly c1: Corner = { mx: 0, my: 0, on: false, reach: 0 };
-  private readonly memory: Memory;
+  private readonly memory: Memory | null;
   private readonly id: number;
+  /** Size of the field, in cells. */
+  private readonly W: number;
+  private readonly H: number;
 
   /** Number of segments stamped so far. */
   get segmentsDone(): number {
     return this.next;
   }
 
+  /**
+   * With no field (only its size), nothing is stamped: the stamper goes
+   * through the motions and adds up the `work` (see `sweepWork`).
+   */
   constructor(
-    private readonly field: Field,
+    private readonly field: Field | null,
     private readonly profile: Profile,
     private readonly samples: ArrayLike<number>,
     private readonly closed: boolean,
+    width = field ? field.w : 0,
+    height = field ? field.h : 0,
   ) {
-    this.memory = memoryOf(field);
-    this.id = ++strokes;
+    this.memory = field ? memoryOf(field) : null;
+    this.id = field ? ++strokes : 0;
+    this.W = width;
+    this.H = height;
   }
 
   /** Take in samples that arrived since the last call. */
@@ -385,9 +409,10 @@ export class PathStamper {
 
   /**
    * Stamp pending segments until `maxLength` more units of path are covered
-   * (or everything ready is done). Returns the length covered by this call.
+   * or `maxWork` more cells have been swept (or everything ready is done).
+   * Returns the length covered by this call.
    */
-  advance(final: boolean, maxLength = Infinity): number {
+  advance(final: boolean, maxLength = Infinity, maxWork = Infinity): number {
     this.ingest(final);
     const { xs, ys, along, closed, c0, c1 } = this;
     const count = xs.length;
@@ -395,8 +420,10 @@ export class PathStamper {
     const total = this.length();
     // A stroke too short for its run-in and run-out shortens both.
     const cap = Math.min(this.profile.cap, total / 3);
+    const width = 2 * this.profile.half;
+    const workLimit = this.work + maxWork;
     let covered = 0;
-    while (this.next < ready && covered < maxLength) {
+    while (this.next < ready && covered < maxLength && this.work < workLimit) {
       const i = this.next++;
       const b = closed ? (i + 1) % count : i + 1;
       const ax = xs[i];
@@ -423,7 +450,22 @@ export class PathStamper {
         const el = Math.sqrt(ex * ex + ey * ey);
         corner(tx, ty, ex / el, ey / el, c1);
       }
-      this.stampSegment(ax, ay, bx, by, len, tx, ty, along[i], first, last, total, cap, final);
+      const swept = this.stampSegment(
+        ax,
+        ay,
+        bx,
+        by,
+        len,
+        tx,
+        ty,
+        along[i],
+        first,
+        last,
+        total,
+        cap,
+        final,
+      );
+      this.work += (swept + SEGMENT_OVERHEAD) * width;
       covered += len;
     }
     this.stamped += covered;
@@ -447,13 +489,9 @@ export class PathStamper {
     total: number,
     cap: number,
     final: boolean,
-  ): void {
-    const { field, profile, c0, c1, memory, id, closed } = this;
+  ): number {
+    const { field, profile, c0, c1, memory, id, closed, W, H } = this;
     const { half, weight } = profile;
-    const { tag, near, at, base, press, prevNear, prevAt } = memory;
-    const W = field.w;
-    const H = field.h;
-    const sand = field.sand;
 
     // The segment shapes the slab beside it and, at either end, its share of
     // the outside of the bend (up to the line dividing it from its neighbour).
@@ -482,11 +520,14 @@ export class PathStamper {
     if (y0 < 0) y0 = 0;
     if (x1 > W - 1) x1 = W - 1;
     if (y1 > H - 1) y1 = H - 1;
-    if (x1 < x0 || y1 < y0) return;
-    field.touch(x0, y0, x1 + 1, y1 + 1);
-
+    if (x1 < x0 || y1 < y0) return 0;
     const sMin = -ext0;
     const sMax = len + ext1;
+    if (!field || !memory) return sMax - sMin;
+    field.touch(x0, y0, x1 + 1, y1 + 1);
+    const { tag, near, at, base, press, prevNear, prevAt } = memory;
+    const sand = field.sand;
+
     const same = SAME_PASS * half;
     const anew = NEW_PASS * half;
     const runIn = !closed;
@@ -689,5 +730,22 @@ export class PathStamper {
         }
       }
     }
+    return sMax - sMin;
   }
+}
+
+/**
+ * What stamping a whole path costs, in cells (see `PathStamper.work`), on a
+ * field of the given size — without stamping anything.
+ */
+export function sweepWork(
+  profile: Profile,
+  samples: ArrayLike<number>,
+  closed: boolean,
+  width: number,
+  height: number,
+): number {
+  const stamper = new PathStamper(null, profile, samples, closed, width, height);
+  stamper.advance(true);
+  return stamper.work;
 }

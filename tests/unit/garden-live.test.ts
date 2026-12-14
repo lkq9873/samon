@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { Garden } from '../../src/core/garden';
-import { strokeFromPoints, strokePath } from '../../src/core/ops';
+import { measureOps, strokeFromPoints, strokePath } from '../../src/core/ops';
 import type { Op } from '../../src/core/ops';
 import { pathLength } from '../../src/core/path';
 import type { Tool } from '../../src/core/stamp';
@@ -169,6 +169,26 @@ describe('live strokes', () => {
 });
 
 describe('previewStone and commitStone', () => {
+  const other: Stone = { id: 2, x: 300, y: 250, size: 30, rot: 3, seed: 4, kind: 2, moss: 0 };
+  const two: Op[] = [
+    { type: 'addStone', stone },
+    { type: 'addStone', stone: other },
+  ];
+  const pass: Op = {
+    type: 'rake',
+    tool: RAKE,
+    strokes: [strokeFromPoints([100, 600, 900, 620])],
+  };
+
+  /** The garden is exactly what its log says, composite included. */
+  function expectAsLogged(): void {
+    h.load(g.ops);
+    expect(stateOf(g)).toEqual(stateOf(h));
+    g.flush();
+    h.flush();
+    expectBitEqual(g.field.height, h.field.height, 'height');
+  }
+
   it('a drag is one undo step that returns the stone to where it was', () => {
     g.load([{ type: 'addStone', stone }]);
     const before = stateOf(g);
@@ -176,16 +196,12 @@ describe('previewStone and commitStone', () => {
     for (let k = 1; k <= 5; k++)
       g.previewStone({ ...stone, x: stone.x + k * 20, rot: stone.rot + k });
     expect(g.ops.length).toBe(opsBefore);
-    g.commitStone(stone);
+    expect(g.commitStone()).toBe(true);
     expect(g.ops.length).toBe(opsBefore + 1);
     const moved = stateOf(g);
     expect(g.stones[0].x).toBe(stone.x + 100);
     // The logged edit rebuilds the same garden, composite included (the old spot was repainted).
-    h.load(g.ops);
-    expect(stateOf(h)).toEqual(moved);
-    g.flush();
-    h.flush();
-    expectBitEqual(g.field.height, h.field.height, 'height');
+    expectAsLogged();
     g.undo();
     expect(stateOf(g)).toEqual(before);
     g.redo();
@@ -195,11 +211,42 @@ describe('previewStone and commitStone', () => {
     expect(g.stones).toHaveLength(0);
   });
 
-  it('previewing the original again puts the stone back', () => {
+  it('previewing the original again puts the stone back, and then there is nothing to record', () => {
     g.load([{ type: 'addStone', stone }]);
     const before = stateOf(g);
+    const revision = g.revision;
     g.previewStone({ ...stone, y: 100 });
     g.previewStone(stone);
+    expect(stateOf(g)).toEqual(before);
+    expect(g.commitStone()).toBe(false);
+    expect(g.ops).toHaveLength(1);
+    expect(g.revision).toBe(revision);
+  });
+
+  it('commitStone() records once, and only if something was previewed', () => {
+    g.load([{ type: 'addStone', stone }]);
+    expect(g.commitStone()).toBe(false);
+    g.previewStone({ ...stone, moss: 3 });
+    expect(g.commitStone()).toBe(true);
+    expect(g.commitStone()).toBe(false);
+    expect(g.ops).toHaveLength(2);
+    expect(g.ops[1]).toEqual({ type: 'editStone', stone: { ...stone, moss: 3 } });
+  });
+
+  it('cancelStone() puts the stone back and records nothing', () => {
+    g.load(two);
+    const before = stateOf(g);
+    const revision = g.revision;
+    g.previewStone({ ...stone, x: 100, size: 90 });
+    expect(stateOf(g)).not.toEqual(before);
+    g.cancelStone();
+    expect(stateOf(g)).toEqual(before);
+    expect(g.commitStone()).toBe(false);
+    expect(g.ops).toHaveLength(2);
+    expect(g.revision).toBe(revision);
+    expectAsLogged();
+    // With nothing previewed it does nothing.
+    g.cancelStone();
     expect(stateOf(g)).toEqual(before);
   });
 
@@ -207,9 +254,78 @@ describe('previewStone and commitStone', () => {
     g.load([{ type: 'addStone', stone }]);
     const before = stateOf(g);
     g.previewStone({ ...stone, id: 77, x: 5 });
-    g.commitStone({ ...stone, id: 77 });
+    expect(g.commitStone()).toBe(false);
     expect(stateOf(g)).toEqual(before);
     expect(g.ops).toHaveLength(1);
+  });
+
+  it('only one stone is previewed at a time: the next one puts the first back', () => {
+    g.load(two);
+    g.previewStone({ ...stone, x: 900 });
+    g.previewStone({ ...other, y: 700 });
+    expect(g.stoneById(stone.id)).toEqual(stone);
+    expect(g.commitStone()).toBe(true);
+    expect(g.ops).toHaveLength(3);
+    expect(g.ops[2]).toEqual({ type: 'editStone', stone: { ...other, y: 700 } });
+    expectAsLogged();
+  });
+
+  it('removing a stone that is being dragged removes it from where the log has it', () => {
+    // What was a bug: the removal was logged against the dragged position,
+    // and undoing it brought the stone back somewhere the log never had it.
+    g.load(two);
+    g.previewStone({ ...stone, x: 200, y: 700 });
+    g.apply({ type: 'removeStone', id: stone.id });
+    expect(g.stones).toEqual([other]);
+    expect(g.commitStone()).toBe(false);
+    expect(g.ops).toHaveLength(3);
+    expectAsLogged();
+    g.undo();
+    expect(g.stoneById(stone.id)).toEqual(stone);
+    expectAsLogged();
+    g.redo();
+    expectAsLogged();
+  });
+
+  it('anything else that changes the garden first puts a previewed stone back', () => {
+    const moved = { ...stone, x: 200, y: 700, rot: 99 };
+    const cases: [string, () => void][] = [
+      ['apply', () => g.apply(pass)],
+      ['apply (another stone)', () => g.apply({ type: 'editStone', stone: { ...other, moss: 2 } })],
+      ['reset', () => g.apply({ type: 'reset', keepStones: true })],
+      ['undo', () => expect(g.undo()).toBe(true)],
+      [
+        'redo',
+        () => {
+          g.cancelStone();
+          g.undo();
+          g.previewStone(moved);
+          expect(g.redo()).toBe(true);
+        },
+      ],
+      ['a stroke', () => expect(draw(g, RAKE, dragPath(rng(2), 300, 300, 80, 3))).toBe(true)],
+      [
+        'a cancelled stroke',
+        () => {
+          const live = g.beginStroke(RAKE);
+          live.add(300, 300);
+          live.add(380, 330);
+          expect(g.stoneById(stone.id)).toEqual(stone);
+          live.cancel();
+        },
+      ],
+      ['play', () => g.play([pass]).finish()],
+    ];
+    for (const [name, change] of cases) {
+      g.load(two);
+      g.apply(pass);
+      g.previewStone(moved);
+      expect(g.stoneById(stone.id)).toEqual(moved);
+      change();
+      expect(g.stoneById(stone.id), name).toEqual(stone);
+      expect(g.commitStone(), name).toBe(false);
+      expectAsLogged();
+    }
   });
 
   it('do nothing while a stroke holds the garden', () => {
@@ -217,7 +333,7 @@ describe('previewStone and commitStone', () => {
     const before = stateOf(g);
     const live = g.beginStroke(RAKE);
     g.previewStone({ ...stone, x: stone.x + 300 });
-    g.commitStone(stone);
+    expect(g.commitStone()).toBe(false);
     live.cancel();
     expect(stateOf(g)).toEqual(before);
     expect(g.ops).toHaveLength(1);
@@ -228,16 +344,31 @@ describe('previewStone and commitStone', () => {
     ]);
     r.step(1);
     g.previewStone({ ...stone, x: stone.x + 300 });
-    g.commitStone(stone);
+    expect(g.commitStone()).toBe(false);
     r.finish();
     expect(g.ops).toHaveLength(2);
     expect(g.stones[0].x).toBe(stone.x);
+  });
+
+  it('a garden loaded or replayed anew forgets a preview', () => {
+    g.load(two);
+    g.previewStone({ ...stone, x: 900 });
+    g.load(two);
+    expect(g.commitStone()).toBe(false);
+    expect(g.stoneById(stone.id)).toEqual(stone);
+    g.previewStone({ ...stone, x: 900 });
+    g.replay(two).finish();
+    expect(g.commitStone()).toBe(false);
+    expect(g.stoneById(stone.id)).toEqual(stone);
+    expectAsLogged();
   });
 
   it('previews are sanitised', () => {
     g.load([{ type: 'addStone', stone }]);
     g.previewStone({ ...stone, x: -40.7, size: 4000 });
     expect(g.stones[0]).toMatchObject({ x: 0, size: 110 });
+    expect(g.commitStone()).toBe(true);
+    expectAsLogged();
   });
 });
 
@@ -295,6 +426,52 @@ describe('replay', () => {
     h.load(ops.slice(0, -1));
     g.undo();
     expect(stateOf(g)).toEqual(stateOf(h));
+  });
+
+  it('a step sweeps about as much as it is allowed, however far it was told to go', () => {
+    // The widest rake scrubbed on the spot: little path, and a great deal of sweeping.
+    const widest: Tool = { kind: 'rake', tines: 15, spacing: 24 };
+    const scrub = Array.from({ length: 60 }, (_, i) => [600 + (i % 2) * 4, 400 + (i % 5)]).flat();
+    const heavy: Op[] = [
+      { type: 'addStone', stone },
+      { type: 'rake', tool: widest, strokes: [strokeFromPoints(scrub)] },
+      { type: 'rake', tool: RAKE, strokes: [strokeFromPoints([100, 100, 900, 500])] },
+    ];
+    const work = measureOps(heavy).work;
+    expect(work).toBeGreaterThan(5e6);
+    expect(pathLength(strokePath(strokeFromPoints(scrub)), false)).toBeLessThan(400);
+    h.load(heavy);
+    const target = stateOf(h);
+
+    // By default a step is a frame's worth, not all it was asked for.
+    let r = g.replay(heavy);
+    expect(r.step(1e9)).toBe(true);
+    expect(g.ops.length).toBeLessThan(heavy.length);
+    r.finish();
+    expect(stateOf(g)).toEqual(target);
+
+    // With a limit, it takes about work ÷ limit steps: a turn of this rake sweeps ~130 000.
+    const limit = 400_000;
+    r = g.replay(heavy);
+    let steps = 0;
+    let last = -1;
+    while (r.step(1e9, limit)) {
+      expect(r.progress).toBeGreaterThan(last);
+      last = r.progress;
+      steps++;
+    }
+    expect(steps).toBeGreaterThanOrEqual(Math.floor(work / (limit + 200_000)));
+    expect(steps).toBeLessThanOrEqual(Math.ceil(work / limit) + heavy.length);
+    expect(r.done).toBe(true);
+    expect(g.ops).toEqual(heavy);
+    expect(stateOf(g)).toEqual(target);
+
+    // No work allowed: no progress, but the replay is still there.
+    r = g.replay(heavy);
+    expect(r.step(100, 0)).toBe(true);
+    expect(r.progress).toBe(0);
+    r.finish();
+    expect(stateOf(g)).toEqual(target);
   });
 
   it('total is the path length of every stroke plus a beat per other op', () => {

@@ -9,6 +9,7 @@ import {
   shareLink,
   stored,
   test,
+  toScreen,
   watchForProblems,
 } from './fixtures';
 
@@ -101,6 +102,44 @@ test('a shared garden does not replace your own until you rake it', async ({
   await expect(page.getByRole('status')).toContainText('is back');
   await page.waitForFunction(() => window.__samon?.idle() === true);
   expect((await gardenState(page)).sand).toBe(mine.sand);
+});
+
+test('a link that arrives in the middle of a stroke ends the stroke and opens', async ({
+  page,
+}) => {
+  await openGarden(page);
+  const first = await gardenState(page);
+  const link = await shareLink(page);
+  // Another garden becomes mine; the link is to the one I started with.
+  await chooseFromMore(page, 'Still water');
+  await settle(page);
+  const mine = await gardenState(page);
+
+  // Half-way through a stroke the link is followed (from another window, say).
+  const [x0, y0] = await toScreen(page, 300, 600);
+  const [x1, y1] = await toScreen(page, 700, 640);
+  await page.mouse.move(x0, y0);
+  await page.mouse.down();
+  await page.mouse.move(x1, y1, { steps: 6 });
+  await page.evaluate((href) => {
+    location.href = href;
+  }, link);
+  await page.waitForFunction(() => window.__samon?.visiting() === true);
+  // The hand that was raking has nothing to do with the garden that arrived.
+  await page.mouse.move(x1 + 60, y1 + 20, { steps: 3 });
+  await page.mouse.up();
+  await settle(page);
+  const shown = await gardenState(page);
+  expect(shown.sand).toBe(first.sand);
+  expect(shown.stones).toEqual(first.stones);
+
+  // The stroke that was cut short stayed with the garden it was made in.
+  await page.goto('./');
+  await settle(page);
+  const back = await gardenState(page);
+  expect(back.ops).toBe(mine.ops + 1);
+  expect(back.sand).not.toBe(mine.sand);
+  expect(back.stones).toEqual(mine.stones);
 });
 
 test('a damaged link is refused politely', async ({ page }) => {

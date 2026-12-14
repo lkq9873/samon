@@ -1,4 +1,8 @@
 import { readFileSync } from 'node:fs';
+import { opsToTextSync } from '../../src/core/codec';
+import { MAX_OPS } from '../../src/core/constants';
+import { strokeFromPoints } from '../../src/core/ops';
+import type { Op } from '../../src/core/ops';
 import {
   brightness,
   chooseFromMore,
@@ -158,6 +162,94 @@ test('stones can be set, moved, turned, changed and taken away', async ({ page }
   expect((await gardenState(page)).stones.length).toBe(before.stones.length);
   await page.getByRole('button', { name: 'Undo' }).click();
   expect((await gardenState(page)).stones.length).toBe(before.stones.length + 1);
+});
+
+test('a stone that is being carried cannot be taken away or undone', async ({ page }) => {
+  await openGarden(page);
+  await page.getByRole('button', { name: 'Stone', exact: true }).click();
+  const [sx, sy] = await toScreen(page, 660, 300);
+  await page.mouse.click(sx, sy);
+  const set = await gardenState(page);
+  const placed = set.stones.at(-1)!;
+
+  // Pick it up, carry it off — and press Delete and Undo before letting go.
+  const [x0, y0] = await toScreen(page, placed.x + 0.5, placed.y + 0.5);
+  const [x1, y1] = await toScreen(page, placed.x + 150.5, placed.y + 80.5);
+  await page.mouse.move(x0, y0);
+  await page.mouse.down();
+  await page.mouse.move(x1, y1, { steps: 6 });
+  await page.keyboard.press('Delete');
+  await page.keyboard.press('z');
+  const carried = await gardenState(page);
+  expect(carried.stones.length).toBe(set.stones.length);
+  expect(carried.ops).toBe(set.ops);
+  await page.mouse.up();
+
+  // It lies where it was dropped, as one step.
+  const dropped = await gardenState(page);
+  expect(dropped.ops).toBe(set.ops + 1);
+  const stone = dropped.stones.find((s) => s.id === placed.id)!;
+  expect(Math.abs(stone.x - (placed.x + 150))).toBeLessThan(4);
+  expect(Math.abs(stone.y - (placed.y + 80))).toBeLessThan(4);
+
+  // Now it can be taken away, and undoing that brings it back to the same spot.
+  await page.keyboard.press('Delete');
+  expect((await gardenState(page)).stones.length).toBe(set.stones.length - 1);
+  await page.keyboard.press('z');
+  expect((await gardenState(page)).stones).toEqual(dropped.stones);
+
+  // What is on the sand is what is kept.
+  await page.reload();
+  await settle(page);
+  const back = await gardenState(page);
+  expect(back.stones).toEqual(dropped.stones);
+  expect(back.sand).toBe(dropped.sand);
+});
+
+test('a garden that is full takes nothing more, and can still be opened', async ({ page }) => {
+  // As many strokes as a garden holds, each too small to matter.
+  const ops: Op[] = Array.from({ length: MAX_OPS }, (_, i) => {
+    const x = 40 + (i % 100) * 12;
+    const y = 40 + Math.floor(i / 100) * 18;
+    return {
+      type: 'rake',
+      tool: { kind: 'rake', tines: 1, spacing: 6 },
+      strokes: [strokeFromPoints([x, y, x + 6, y])],
+    };
+  });
+  await page.addInitScript((text) => {
+    if (sessionStorage.getItem('seeded')) return;
+    sessionStorage.setItem('seeded', '1');
+    localStorage.setItem('samon.garden', text);
+  }, opsToTextSync(ops));
+  await openGarden(page);
+  const full = await gardenState(page);
+  expect(full.ops).toBe(MAX_OPS);
+  expect(full.stones).toEqual([]);
+
+  // There is no room for a stroke…
+  await drag(page, STROKE);
+  await expect(page.getByRole('status')).toContainText('cannot hold any more');
+  expect(await gardenState(page)).toEqual(full);
+
+  // …and none for a stone either.
+  await page.getByRole('button', { name: 'Stone', exact: true }).click();
+  const [sx, sy] = await toScreen(page, 660, 600);
+  await page.mouse.click(sx, sy);
+  expect(await gardenState(page)).toEqual(full);
+
+  // What is kept is still a garden that opens.
+  await page.reload();
+  await settle(page);
+  const back = await gardenState(page);
+  expect(back.ops).toBe(MAX_OPS);
+  expect(back.sand).toBe(full.sand);
+
+  // Levelling the sand makes room again.
+  await page.getByRole('button', { name: 'Patterns' }).click();
+  await page.getByRole('button', { name: 'Level the sand' }).click();
+  await page.mouse.click(sx, sy);
+  expect((await gardenState(page)).stones.length).toBe(1);
 });
 
 test('patterns rake the whole bed, and levelling clears it', async ({ page }) => {

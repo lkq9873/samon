@@ -14,6 +14,7 @@
  */
 
 import {
+  MAX_OP_WORK,
   MAX_POINTS_PER_STROKE,
   MAX_STONES,
   MAX_STROKE_LENGTH,
@@ -23,8 +24,8 @@ import {
 } from './constants';
 import { Field } from './field';
 import type { FlushResult, TileSnapshot } from './field';
-import { canonicalOp, strokeFromPoints, strokePath } from './ops';
-import type { Op } from './ops';
+import { canonicalOp, opWork, strokeFromPoints, strokePath } from './ops';
+import type { Op, Stroke } from './ops';
 import { PathBuilder, pathLength, simplifyPath } from './path';
 import { PathStamper, canonicalTool, profileFor } from './stamp';
 import type { Tool } from './stamp';
@@ -42,6 +43,14 @@ import type { Stone } from './stones';
 const LIVE_STEP = 2.5;
 /** How far the stored stroke may deviate from what was drawn (units). */
 const SIMPLIFY_TOLERANCE = 0.15;
+/**
+ * A stroke being drawn stops taking points once it has swept this much — a
+ * little under the most an operation may ask for, because its stored form is
+ * not quite the path that was drawn.
+ */
+const LIVE_WORK = MAX_OP_WORK * 0.8;
+/** The most cells a replay sweeps in one step, unless told otherwise: a frame's worth. */
+const STEP_WORK = 800_000;
 /** When a garden is built from its log, the last few steps keep undo snapshots. */
 const REBUILD_SNAPSHOTS = 32;
 /** Sand never rises higher than this above the level bed. */
@@ -76,12 +85,47 @@ export interface LiveStroke {
   cancel(): void;
 }
 
+function sameStone(a: Stone, b: Stone): boolean {
+  return (
+    a.id === b.id &&
+    a.x === b.x &&
+    a.y === b.y &&
+    a.size === b.size &&
+    a.rot === b.rot &&
+    a.seed === b.seed &&
+    a.kind === b.kind &&
+    a.moss === b.moss
+  );
+}
+
+/**
+ * `stroke`, or as much of it from its start as one operation may ask for.
+ * A stroke stops growing well before that (LIVE_WORK), so this is a
+ * guarantee rather than something that happens.
+ */
+function withinOpWork(tool: Tool, stroke: Stroke): Stroke {
+  const upTo = (count: number): Stroke => ({ pts: stroke.pts.slice(0, count * 2), closed: false });
+  const fits = (s: Stroke): boolean =>
+    opWork({ type: 'rake', tool, strokes: [s] }, MAX_OP_WORK) <= MAX_OP_WORK;
+  if (fits(stroke)) return stroke;
+  let lo = 2;
+  let hi = (stroke.pts.length >> 1) - 1;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    if (fits(upTo(mid))) lo = mid;
+    else hi = mid - 1;
+  }
+  return upTo(lo);
+}
+
 export class Garden {
   readonly field = new Field();
   private stoneList: Stone[] = [];
   private entries: Entry[] = [];
   private redoStack: Op[] = [];
   private busy = false;
+  /** A stone shown in a state the log does not have yet, as the log has it (see `previewStone`). */
+  private pendingStone: Stone | null = null;
   /** Bumped on every change to the log; cheap way for the UI to notice. */
   revision = 0;
 
@@ -133,6 +177,7 @@ export class Garden {
    */
   apply(op: Op): void {
     if (this.busy) throw new Error('Garden: busy');
+    this.cancelStone();
     const c = canonicalOp(op);
     const entry = this.perform(c);
     this.commit(entry);
@@ -179,6 +224,7 @@ export class Garden {
     // is locked.
     const canonical = canonicalTool(tool);
     const profile = profileFor(canonical);
+    this.cancelStone();
     const field = this.field;
     field.beginCapture();
     this.busy = true;
@@ -198,8 +244,9 @@ export class Garden {
         if (!open || full || !Number.isFinite(x) || !Number.isFinite(y)) return;
         const n = raw.length;
         const d = n === 0 ? 0 : Math.hypot(x - raw[n - 2], y - raw[n - 1]);
-        // The stroke stops growing at MAX_STROKE_LENGTH (see `hasRoom`).
-        if (fed + d > MAX_STROKE_LENGTH) {
+        // The stroke stops growing once it is as long, or has swept as much,
+        // as one stroke may (see `hasRoom`).
+        if (fed + d > MAX_STROKE_LENGTH || stamper.work > LIVE_WORK) {
           full = true;
           return;
         }
@@ -230,7 +277,7 @@ export class Garden {
         }
         const stroke = strokeFromPoints(simple);
         if (stroke.pts.length < 4) return false;
-        this.apply({ type: 'rake', tool: canonical, strokes: [stroke] });
+        this.apply({ type: 'rake', tool: canonical, strokes: [withinOpWork(canonical, stroke)] });
         return true;
       },
       cancel: (): void => {
@@ -244,6 +291,7 @@ export class Garden {
 
   undo(): boolean {
     if (!this.canUndo) return false;
+    this.cancelStone();
     const entry = this.entries.pop()!;
     this.redoStack.push(entry.op);
     if (entry.tiles) {
@@ -258,6 +306,7 @@ export class Garden {
 
   redo(): boolean {
     if (!this.canRedo) return false;
+    this.cancelStone();
     const op = canonicalOp(this.redoStack[this.redoStack.length - 1]);
     const entry = this.perform(op);
     this.redoStack.pop();
@@ -270,6 +319,7 @@ export class Garden {
   /** Replace the whole garden with the result of `ops` (clears undo history). */
   load(ops: readonly Op[]): void {
     if (this.busy) throw new Error('Garden: busy');
+    this.pendingStone = null;
     this.entries = ops.map((op) => ({ op: canonicalOp(op), tiles: null, stonesBefore: null }));
     this.redoStack.length = 0;
     this.rebuild();
@@ -282,6 +332,7 @@ export class Garden {
    */
   replay(ops: readonly Op[]): Replay {
     if (this.busy) throw new Error('Garden: busy');
+    this.pendingStone = null;
     this.entries = [];
     this.wipe();
     return this.run(ops, ops.length - REBUILD_SNAPSHOTS);
@@ -293,6 +344,7 @@ export class Garden {
    */
   play(ops: readonly Op[]): Replay {
     if (this.busy) throw new Error('Garden: busy');
+    this.cancelStone();
     return this.run(ops, 0);
   }
 
@@ -354,31 +406,54 @@ export class Garden {
 
   /**
    * Show a stone in a new state without logging it — used while dragging.
-   * Follow up with `commitStone(original)` to record the change as one step,
-   * or call `previewStone(original)` again to put it back.
+   * Follow up with `commitStone()` to record the change as one step, or
+   * `cancelStone()` to put the stone back. Only one stone can be shown this
+   * way at a time, and anything else that changes the garden first puts it
+   * back: the garden is never left different from what its log says.
    */
   previewStone(stone: Stone): void {
     if (this.busy) return;
     const i = this.stoneList.findIndex((s) => s.id === stone.id);
     if (i < 0) return;
-    this.invalidateStone(this.stoneList[i]);
-    this.stoneList[i] = sanitizeStone(stone, this.field.w, this.field.h);
-    this.invalidateStone(this.stoneList[i]);
+    if (this.pendingStone && this.pendingStone.id !== stone.id) this.cancelStone();
+    this.pendingStone ??= cloneStone(this.stoneList[i]);
+    this.showStone(this.stoneById(stone.id)!, sanitizeStone(stone, this.field.w, this.field.h));
   }
 
-  /** Record the difference between `original` and the previewed stone as an edit. */
-  commitStone(original: Stone): void {
-    if (this.busy) return;
+  /**
+   * Record the stone being previewed, as it is shown now, as one edit.
+   * Returns false if there was nothing to record.
+   */
+  commitStone(): boolean {
+    const original = this.pendingStone;
+    if (!original || this.busy) return false;
+    this.pendingStone = null;
     const current = this.stoneById(original.id);
-    if (!current) return;
-    const stonesBefore = this.stoneList.map((s) =>
-      s.id === original.id ? { ...original } : cloneStone(s),
-    );
+    if (!current || sameStone(current, original)) return false;
+    const stonesBefore = this.stoneList.map((s) => cloneStone(s === current ? original : s));
     this.commit({
       op: { type: 'editStone', stone: cloneStone(current) },
       tiles: new Map(),
       stonesBefore,
     });
+    return true;
+  }
+
+  /** Put a stone that is being previewed back as the log has it. */
+  cancelStone(): void {
+    const original = this.pendingStone;
+    if (!original) return;
+    this.pendingStone = null;
+    const current = this.stoneById(original.id);
+    if (current) this.showStone(current, original);
+  }
+
+  /** Replace `current` (a stone of the garden) by `next`, in place. */
+  private showStone(current: Stone, next: Stone): void {
+    const i = this.stoneList.indexOf(current);
+    this.invalidateStone(current);
+    this.stoneList[i] = next;
+    this.invalidateStone(next);
   }
 
   // ── Internals ────────────────────────────────────────────────────────────
@@ -528,10 +603,14 @@ export class Replay {
     return this.ended;
   }
 
-  /** Advance by roughly `budget` path units. Returns true while more remains. */
-  step(budget: number): boolean {
+  /**
+   * Advance by roughly `budget` path units — less, if that would sweep more
+   * than `work` cells, so that a step never takes long whatever the path is
+   * like. Returns true while more remains.
+   */
+  step(budget: number, work = STEP_WORK): boolean {
     if (this.ended) return false;
-    while (budget > 0 && this.opIndex < this.ops.length) {
+    while (budget > 0 && work > 0 && this.opIndex < this.ops.length) {
       const op = this.ops[this.opIndex];
       if (!this.opBegun) {
         this.host.begin(op, this.opIndex);
@@ -566,7 +645,9 @@ export class Replay {
           stroke.closed,
         );
       }
-      const covered = this.stamper.advance(true, budget);
+      const before = this.stamper.work;
+      const covered = this.stamper.advance(true, budget, work);
+      work -= this.stamper.work - before;
       this.progress += covered;
       budget -= Math.max(covered, 0.5);
       const head = this.stamper.head;
@@ -582,7 +663,7 @@ export class Replay {
 
   /** Jump straight to the finished garden. */
   finish(): void {
-    while (!this.ended) this.step(Infinity);
+    while (!this.ended) this.step(Infinity, Infinity);
   }
 
   private end(): void {

@@ -54,6 +54,7 @@ export const DEFAULT_SETTINGS: Settings = {
 const SETTINGS_KEY = 'samon.settings';
 const GARDEN_KEY = 'samon.garden';
 const BACKUP_KEY = 'samon.backup';
+const UNREADABLE_KEY = 'samon.unreadable';
 
 function read(key: string): string | null {
   try {
@@ -130,4 +131,13 @@ export function loadBackupText(): string | null {
 
 export function saveBackupText(text: string | null): boolean {
   return write(BACKUP_KEY, text);
+}
+
+/**
+ * Saved data this version of the app could not read is kept out of harm's
+ * way rather than written over: another version may have saved it, and may
+ * read it.
+ */
+export function keepUnreadable(text: string): boolean {
+  return write(UNREADABLE_KEY, text);
 }
