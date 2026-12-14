@@ -14,10 +14,13 @@ export const TILES_X = FIELD_W / TILE;
 export const TILES_Y = FIELD_H / TILE;
 
 /** Stroke points are stored in 1/Q units, which keeps them small integers. */
-export const Q = 4;
+export const Q = 8;
 
-/** Stroke points may wander this far outside the bed (the rake can leave it). */
-export const POINT_MARGIN = 160;
+/**
+ * Stroke points may lie this far outside the bed: the rake can leave it, and
+ * straight passes begin and end well clear of the frame.
+ */
+export const POINT_MARGIN = 1024;
 
 /** Hard limits that keep gardens cheap to store, share and replay. */
 export const MAX_STONES = 24;
