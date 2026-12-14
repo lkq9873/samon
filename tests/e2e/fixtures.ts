@@ -130,3 +130,38 @@ export async function chooseFromMore(page: Page, name: string | RegExp): Promise
   await page.getByRole('button', { name: 'More', exact: true }).click();
   await page.getByRole('dialog').getByRole('button', { name }).click();
 }
+
+/** Follow a share link and skip the replay it opens with. */
+export async function followLink(page: Page, link: string): Promise<void> {
+  await page.goto(link);
+  await expect(page.getByText('Raking…')).toBeVisible();
+  await page.getByRole('button', { name: 'Skip' }).click();
+  await page.waitForFunction(() => window.__samon?.idle() === true);
+}
+
+/** Drag a finger through points given in bed coordinates. */
+export async function touchDrag(page: Page, points: [number, number][], steps = 6): Promise<void> {
+  const client = await page.context().newCDPSession(page);
+  const touch = (type: 'touchStart' | 'touchMove' | 'touchEnd', at?: [number, number]) =>
+    client.send('Input.dispatchTouchEvent', {
+      type,
+      touchPoints: at ? [{ x: at[0], y: at[1] }] : [],
+    });
+  let from = await toScreen(page, points[0][0], points[0][1]);
+  await touch('touchStart', from);
+  for (const [wx, wy] of points.slice(1)) {
+    const to = await toScreen(page, wx, wy);
+    for (let k = 1; k <= steps; k++) {
+      const t = k / steps;
+      await touch('touchMove', [from[0] + (to[0] - from[0]) * t, from[1] + (to[1] - from[1]) * t]);
+    }
+    from = to;
+  }
+  await touch('touchEnd');
+  await client.detach();
+}
+
+/** What the app has kept in this browser under `key`. */
+export function stored(page: Page, key: string): Promise<string | null> {
+  return page.evaluate((k) => localStorage.getItem(k), key);
+}

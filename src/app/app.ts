@@ -99,6 +99,9 @@ const NARROW = 700;
 const MAX_PIXELS = 8.4e6;
 /** Longest the page may pause to finish an animation on the spot, in milliseconds. */
 const FINISH_BUDGET = 120;
+/** While a garden is hurried onto the sand: work per frame, and time between redraws (ms). */
+const HURRY_SLICE = 12;
+const HURRY_REDRAW = 160;
 /** How long a rake's string is, in CSS pixels, by pointer type. */
 const LAG: Record<string, number> = { mouse: 11, pen: 8, touch: 17 };
 
@@ -140,6 +143,7 @@ export class App {
   private pending: (() => void) | null = null;
   private frameId = 0;
   private lastFrame = 0;
+  private lastDraw = 0;
   private seenRevision = -1;
   private saveTimer = 0;
   private unsaved = false;
@@ -348,10 +352,17 @@ export class App {
     this.lastFrame = now;
     if (this.run) this.stepRun(dt);
 
-    const change = this.garden.flush();
-    if (change) this.renderer.upload(this.garden.field, change, this.garden.tallest);
-    this.renderer.render();
-    this.overlay.draw(this.overlayScene());
+    // A garden being hurried onto the sand changes everywhere at once, and
+    // lighting all of it afresh is the costly part: show it a few times a
+    // second instead of every frame.
+    const hurrying = this.run !== null && this.run.speed === Infinity;
+    if (!hurrying || now - this.lastDraw >= HURRY_REDRAW) {
+      this.lastDraw = now;
+      const change = this.garden.flush();
+      if (change) this.renderer.upload(this.garden.field, change, this.garden.tallest);
+      this.renderer.render();
+      this.overlay.draw(this.overlayScene());
+    }
 
     if (this.garden.revision !== this.seenRevision) {
       this.seenRevision = this.garden.revision;
@@ -407,7 +418,7 @@ export class App {
     if (!run) return;
     if (run.speed === Infinity) {
       // No animation wanted: do as much as fits in a frame and stay responsive.
-      const until = performance.now() + 9;
+      const until = performance.now() + HURRY_SLICE;
       while (!run.replay.done && performance.now() < until) run.replay.step(900);
     } else {
       run.replay.step(run.speed * dt);
