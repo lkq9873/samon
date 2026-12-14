@@ -1,0 +1,16 @@
+import { defineConfig } from 'vitest/config';
+import { offline } from './scripts/vite-plugin-offline';
+
+export default defineConfig({
+  // Relative base: the site works from any sub-path (e.g. GitHub Pages).
+  base: './',
+  plugins: [offline()],
+  build: {
+    target: 'es2022',
+    sourcemap: true,
+  },
+  test: {
+    include: ['tests/unit/**/*.test.ts'],
+    environment: 'node',
+  },
+});
