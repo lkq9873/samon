@@ -9,6 +9,9 @@ const { version } = JSON.parse(
 export default defineConfig({
   // Relative base: the site works from any sub-path (e.g. GitHub Pages).
   base: './',
+  // One page and no client-side routes: an address that is not a file is a 404,
+  // as it is on the static host, rather than a second copy of the page.
+  appType: 'mpa',
   plugins: [offline()],
   define: {
     __APP_VERSION__: JSON.stringify(version),

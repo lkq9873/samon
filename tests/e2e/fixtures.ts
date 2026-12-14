@@ -134,9 +134,9 @@ export async function chooseFromMore(page: Page, name: string | RegExp): Promise
 /** Follow a share link and skip the replay it opens with. */
 export async function followLink(page: Page, link: string): Promise<void> {
   await page.goto(link);
-  await expect(page.getByText('Raking…')).toBeVisible();
-  await page.getByRole('button', { name: 'Skip' }).click();
-  await page.waitForFunction(() => window.__samon?.idle() === true);
+  // The link is read in the background; the visit begins once it has been.
+  await page.waitForFunction(() => window.__samon?.visiting() === true);
+  await settle(page);
 }
 
 /** Drag a finger through points given in bed coordinates. */
