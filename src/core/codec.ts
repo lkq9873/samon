@@ -46,10 +46,12 @@ const TAG_EDIT_STONE = 3;
 const TAG_REMOVE_STONE = 4;
 const TAG_RESET = 5;
 
-const MAX_OPS = 4000;
+/** Most operations a garden may hold and still be saved or shared. */
+export const MAX_OPS = 4000;
 const MAX_STROKES_PER_OP = 2000;
 const MAX_POINTS_PER_STROKE = 6000;
-const MAX_TOTAL_POINTS = 250_000;
+/** Most path points a garden may hold and still be saved or shared. */
+export const MAX_TOTAL_POINTS = 400_000;
 /** Largest decoded payload accepted, in bytes (guards against decompression bombs). */
 const MAX_DECODED_BYTES = 2 * 1024 * 1024;
 /** Longest text accepted at all. */

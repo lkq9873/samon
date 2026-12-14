@@ -14,7 +14,7 @@ import { rectUnion } from '../core/math';
 import type { Rect } from '../core/math';
 import { BAKE_FRAGMENT, FRAME_HEIGHT, SCENE_FRAGMENT, VERTEX } from './shaders';
 import type { Lighting } from './sky';
-import { fragToWorldMatrix } from './view';
+import { fragToWorldMatrix, worldToScreen } from './view';
 import type { View } from './view';
 
 /** Farthest ambient-occlusion tap, in cells (keep in sync with the bake shader). */
@@ -83,6 +83,12 @@ export class Renderer {
   private maxHeight = 0;
   /** Region of the light cache that must be re-baked; null if none. */
   private stale: Rect | null = { x0: 0, y0: 0, x1: FIELD_W, y1: FIELD_H };
+  /**
+   * What must be redrawn on screen: everything, a region of the bed (the
+   * drawing buffer is preserved between frames, so a rake stroke only costs
+   * the pixels it touches), or nothing.
+   */
+  private redraw: Rect | 'all' | null = 'all';
   private lost = false;
 
   /** Called after a lost context has been restored; re-upload the field then. */
@@ -94,6 +100,7 @@ export class Renderer {
       antialias: false,
       depth: false,
       stencil: false,
+      preserveDrawingBuffer: true,
       powerPreference: 'high-performance',
     });
     if (!gl) throw new RendererError('WebGL2 is not available');
@@ -107,6 +114,7 @@ export class Renderer {
       this.lost = false;
       this.setup();
       this.stale = { x0: 0, y0: 0, x1: FIELD_W, y1: FIELD_H };
+      this.redraw = 'all';
       this.onRestore?.();
     });
   }
@@ -167,17 +175,26 @@ export class Renderer {
     this.dpr = dpr;
     const w = Math.max(1, Math.round(cssWidth * dpr));
     const h = Math.max(1, Math.round(cssHeight * dpr));
-    if (this.canvas.width !== w) this.canvas.width = w;
-    if (this.canvas.height !== h) this.canvas.height = h;
+    if (this.canvas.width !== w || this.canvas.height !== h) {
+      this.canvas.width = w;
+      this.canvas.height = h;
+      this.redraw = 'all';
+    }
   }
 
   setView(view: View): void {
+    const v = this.view;
+    if (v.scale === view.scale && v.ox === view.ox && v.oy === view.oy && v.rotated === view.rotated) {
+      return;
+    }
     this.view = view;
+    this.redraw = 'all';
   }
 
   setLighting(lighting: Lighting): void {
     const prev = this.lighting;
     this.lighting = lighting;
+    this.redraw = 'all';
     // Moving the light moves every shadow.
     if (
       !prev ||
@@ -223,7 +240,9 @@ export class Renderer {
     gl.pixelStorei(gl.UNPACK_SKIP_PIXELS, 0);
     gl.pixelStorei(gl.UNPACK_SKIP_ROWS, 0);
 
-    this.stale = rectUnion(this.stale, this.lightFootprint(change));
+    const footprint = this.lightFootprint(change);
+    this.stale = rectUnion(this.stale, footprint);
+    if (this.redraw !== 'all') this.redraw = rectUnion(this.redraw, footprint);
   }
 
   /**
@@ -337,13 +356,50 @@ export class Renderer {
     gl.drawArrays(gl.TRIANGLES, 0, 3);
   }
 
-  /** Draw a frame to the canvas. */
+  /** True if `render()` has anything to draw. */
+  get needsRender(): boolean {
+    return this.redraw !== null && !this.lost && this.lighting !== null;
+  }
+
+  /** Force the next `render()` to repaint the whole canvas. */
+  invalidate(): void {
+    this.redraw = 'all';
+  }
+
+  /** Bring the canvas up to date. Cheap when little or nothing has changed. */
   render(): void {
     const lighting = this.lighting;
-    if (this.lost || !lighting) return;
+    const redraw = this.redraw;
+    if (this.lost || !lighting || !redraw) return;
+    this.redraw = null;
+    const gl = this.gl;
     this.bakeLight(lighting);
-    this.gl.bindFramebuffer(this.gl.FRAMEBUFFER, null);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    if (redraw === 'all') {
+      this.drawScene(lighting, this.view, this.dpr, this.canvas.width, this.canvas.height);
+      return;
+    }
+    const box = this.screenBox(redraw);
+    if (!box) return;
+    gl.enable(gl.SCISSOR_TEST);
+    gl.scissor(box.x, box.y, box.w, box.h);
     this.drawScene(lighting, this.view, this.dpr, this.canvas.width, this.canvas.height);
+    gl.disable(gl.SCISSOR_TEST);
+  }
+
+  /** Drawing-buffer rectangle (GL convention, origin bottom-left) covering a bed region. */
+  private screenBox(r: Rect): { x: number; y: number; w: number; h: number } | null {
+    // Shading reads a neighbourhood of cells, so pad the region a little.
+    const pad = 3;
+    const a = worldToScreen(this.view, r.x0 - pad, r.y0 - pad);
+    const b = worldToScreen(this.view, r.x1 + pad, r.y1 + pad);
+    const dpr = this.dpr;
+    const x0 = Math.max(0, Math.floor(Math.min(a[0], b[0]) * dpr) - 1);
+    const x1 = Math.min(this.canvas.width, Math.ceil(Math.max(a[0], b[0]) * dpr) + 1);
+    const top = Math.max(0, Math.floor(Math.min(a[1], b[1]) * dpr) - 1);
+    const bottom = Math.min(this.canvas.height, Math.ceil(Math.max(a[1], b[1]) * dpr) + 1);
+    if (x1 <= x0 || bottom <= top) return null;
+    return { x: x0, y: this.canvas.height - bottom, w: x1 - x0, h: bottom - top };
   }
 
   /** Largest image side `capture` can produce on this device. */

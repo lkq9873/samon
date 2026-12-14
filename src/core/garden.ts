@@ -3,9 +3,10 @@
  * operations that produced both.
  *
  * Undo normally restores copy-on-write tile snapshots, which is instant. Old
- * snapshots are discarded to bound memory, and gardens loaded from a link or
- * from storage never had any — for those steps undo simply rebuilds the
- * garden from the log, which is slower but always available.
+ * snapshots are discarded to bound memory, and a garden built from a log
+ * (a shared link, saved work) only has them for its last few steps. Beyond
+ * those, undo rebuilds the garden from the log — slower, but always
+ * available — and takes fresh snapshots as it goes.
  */
 
 import { MAX_STONES, MAX_UNDO_BYTES, MAX_UNDO_STEPS, TILE } from './constants';
@@ -16,13 +17,17 @@ import type { Op } from './ops';
 import { PathBuilder, pathLength, simplifyPath } from './path';
 import { PathStamper, profileFor } from './stamp';
 import type { Tool } from './stamp';
-import { cloneStone, sanitizeStone, stoneExtent, stoneHit } from './stones';
+import { cloneStone, sanitizeStone, stoneExtent, stoneHit, stoneSprite } from './stones';
 import type { Stone } from './stones';
 
 /** While drawing, a path point is taken every time the tool moves this far (units). */
 const LIVE_STEP = 2.5;
 /** How far the stored stroke may deviate from what was drawn (units). */
 const SIMPLIFY_TOLERANCE = 0.15;
+/** When a garden is built from its log, the last few steps keep undo snapshots. */
+const REBUILD_SNAPSHOTS = 32;
+/** Sand never rises higher than this above the level bed. */
+const SAND_PEAK = 3;
 
 const TILE_BYTES = TILE * TILE * 4;
 
@@ -87,6 +92,13 @@ export class Garden {
   /** True if nothing has been done to the sand and no stone is placed. */
   get isEmpty(): boolean {
     return this.entries.length === 0;
+  }
+
+  /** Height of the tallest thing in the garden: bounds how far shadows reach. */
+  get tallest(): number {
+    let h = SAND_PEAK;
+    for (const s of this.stoneList) h = Math.max(h, stoneSprite(s).maxH);
+    return h;
   }
 
   /** Re-composite whatever changed since the last call (for the renderer). */
@@ -212,20 +224,43 @@ export class Garden {
    */
   replay(ops: readonly Op[]): Replay {
     if (this.busy) throw new Error('Garden: busy');
-    this.busy = true;
     this.entries = [];
-    this.redoStack.length = 0;
     this.wipe();
+    return this.run(ops, ops.length - REBUILD_SNAPSHOTS);
+  }
+
+  /**
+   * Carry out `ops` on top of the garden as it stands, as an animation. Each
+   * becomes an ordinary undoable step. The garden is busy until it finishes.
+   */
+  play(ops: readonly Op[]): Replay {
+    if (this.busy) throw new Error('Garden: busy');
+    return this.run(ops, 0);
+  }
+
+  private run(ops: readonly Op[], snapshotFrom: number): Replay {
+    this.busy = true;
+    this.redoStack.length = 0;
     this.revision++;
+    let capturing = false;
+    let stonesBefore: Stone[] | null = null;
     return new Replay(ops, {
       field: this.field,
+      begin: (op, index) => {
+        capturing = index >= snapshotFrom;
+        if (!capturing) return;
+        this.field.beginCapture();
+        stonesBefore = op.type === 'rake' ? null : this.stoneList.map(cloneStone);
+      },
       execute: (op) => this.execute(op),
       logged: (op) => {
-        this.entries.push({ op, tiles: null, stonesBefore: null });
+        const tiles = capturing ? this.field.endCapture() : null;
+        this.entries.push({ op, tiles, stonesBefore: capturing ? stonesBefore : null });
         this.revision++;
       },
       finished: () => {
         this.busy = false;
+        this.trimSnapshots();
         this.revision++;
       },
     });
@@ -337,10 +372,23 @@ export class Garden {
     this.field.resetSand();
   }
 
-  /** Recreate the garden from the log alone. */
+  /** Recreate the garden from the log alone, with snapshots for its last steps. */
   private rebuild(): void {
     this.wipe();
-    for (const entry of this.entries) this.execute(entry.op);
+    const snapshotFrom = this.entries.length - REBUILD_SNAPSHOTS;
+    this.entries.forEach((entry, i) => {
+      if (i < snapshotFrom) {
+        entry.tiles = null;
+        entry.stonesBefore = null;
+        this.execute(entry.op);
+        return;
+      }
+      this.field.beginCapture();
+      entry.stonesBefore = entry.op.type === 'rake' ? null : this.stoneList.map(cloneStone);
+      this.execute(entry.op);
+      entry.tiles = this.field.endCapture();
+    });
+    this.trimSnapshots();
   }
 
   /** Drop the oldest snapshots once they outgrow the memory budget. */
@@ -365,7 +413,10 @@ export class Garden {
 
 interface ReplayHost {
   field: Field;
+  /** An operation is about to start. */
+  begin(op: Op, index: number): void;
   execute(op: Op): void;
+  /** An operation is complete and belongs in the log. */
   logged(op: Op): void;
   finished(): void;
 }
@@ -383,6 +434,7 @@ export class Replay {
   pose: ToolPose | null = null;
 
   private opIndex = 0;
+  private opBegun = false;
   private strokeIndex = 0;
   private stamper: PathStamper | null = null;
   private path: number[] = [];
@@ -413,10 +465,15 @@ export class Replay {
     if (this.ended) return false;
     while (budget > 0 && this.opIndex < this.ops.length) {
       const op = this.ops[this.opIndex];
+      if (!this.opBegun) {
+        this.host.begin(op, this.opIndex);
+        this.opBegun = true;
+      }
       if (op.type !== 'rake') {
         this.host.execute(op);
         this.host.logged(op);
         this.opIndex++;
+        this.opBegun = false;
         this.pose = null;
         this.progress += STONE_COST;
         budget -= STONE_COST;
@@ -425,6 +482,7 @@ export class Replay {
       if (this.strokeIndex >= op.strokes.length) {
         this.host.logged(op);
         this.opIndex++;
+        this.opBegun = false;
         this.strokeIndex = 0;
         continue;
       }

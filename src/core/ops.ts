@@ -56,6 +56,15 @@ export function strokePath(stroke: Stroke): number[] {
   return buildPath(pts, stroke.closed);
 }
 
+/** Number of path points in a log — what makes a garden heavy to store and replay. */
+export function countPoints(ops: readonly Op[]): number {
+  let n = 0;
+  for (const op of ops) {
+    if (op.type === 'rake') for (const s of op.strokes) n += s.pts.length >> 1;
+  }
+  return n;
+}
+
 /**
  * Reduce an operation log to the shortest one that builds the same garden:
  * the surviving stones first, then every rake pass since the sand was last
