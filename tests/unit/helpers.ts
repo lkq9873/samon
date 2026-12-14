@@ -123,7 +123,7 @@ export interface CountingField extends FakeField {
 
 /**
  * A field whose sand counts writes per cell and throws on any write outside
- * the array — the probe for mitre ownership ("each cell exactly once").
+ * the array — the probe for where, and how often, the stamper writes.
  */
 export function countingField(w: number, h: number, init = 0): CountingField {
   const base = fakeField(w, h, init);
