@@ -205,25 +205,29 @@ describe('buildPath (closed)', () => {
     expect(buildPath([0, 0, 10, 0], true)).toEqual([]);
   });
 
-  // BUG: buildPath(closed) does not drop a last control point equal to the first, leaving a duplicate end sample.
-  it.fails('a loop whose last control point repeats the first still has no duplicate end', () => {
+  // Regression (was a bug): buildPath(closed) does not drop a last control point equal to the first, leaving a duplicate end sample.
+  it('a loop whose last control point repeats the first still has no duplicate end', () => {
     const s = buildPath([0, 0, 100, 0, 100, 100, 0, 100, 0, 0], true);
     const n = s.length >> 1;
     expect(Math.hypot(s[0] - s[n * 2 - 2], s[1] - s[n * 2 - 1])).toBeGreaterThan(1e-6);
   });
 
-  // BUG: closed paths keep zero-length spans from consecutive duplicate control points (open paths skip them).
-  it.fails('consecutive duplicate control points do not produce zero-length segments', () => {
+  // Regression (was a bug): closed paths keep zero-length spans from consecutive duplicate control points (open paths skip them).
+  it('consecutive duplicate control points do not produce zero-length segments', () => {
     const s = buildPath([0, 0, 100, 0, 100, 0, 100, 100, 0, 100], true);
     for (const len of segmentLengths(s, true)) expect(len).toBeGreaterThan(1e-6);
   });
 
-  it('strokePath of a stroke whose loop repeats its start is reachable from ordinary input', () => {
-    // strokeFromPoints only drops consecutive duplicates, so a hand-drawn loop
-    // that returns to its start keeps the repeated point.
-    const stroke = strokeFromPoints([0, 0, 100, 0, 100, 100, 0, 100, 0, 0], true);
-    expect(stroke.pts.length).toBe(10);
-    expect(strokePath(stroke).length).toBeGreaterThan(0);
+  it('a hand-drawn loop that returns to its start does not keep the repeated point', () => {
+    const stroke = strokeFromPoints([0, 0, 100, 0, 100, 100, 0, 100, 0, 0, 0, 0], true);
+    expect(stroke.pts.length).toBe(8);
+    const s = strokePath(stroke);
+    for (const len of segmentLengths(s, true)) expect(len).toBeGreaterThan(1e-6);
+  });
+
+  it('an open stroke keeps a final point equal to its first', () => {
+    const stroke = strokeFromPoints([0, 0, 100, 0, 100, 100, 0, 0]);
+    expect(stroke.pts.length).toBe(8);
   });
 });
 

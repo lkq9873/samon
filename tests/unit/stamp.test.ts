@@ -185,13 +185,19 @@ describe('a straight stroke on flat sand', () => {
     let checked = 0;
     for (let j = 0; j < f.h; j++) {
       const u = Math.abs(j + 0.5 - y);
-      if (u < crest) continue;
+      if (u <= profileFor(tool).bermFrom) continue;
       for (let i = 0; i < f.w; i++) {
         expect(f.sand[j * f.w + i]).toBeGreaterThanOrEqual(init[j * f.w + i]);
         checked++;
       }
     }
     expect(checked).toBeGreaterThan(1000);
+  });
+
+  it('the berm starts just past the outer crest', () => {
+    const p = profileFor(tool);
+    expect(p.bermFrom).toBeGreaterThan(crest);
+    expect(p.bermFrom).toBeLessThanOrEqual(crest + 0.25);
   });
 
   it('is deterministic, grain included', () => {
@@ -249,8 +255,8 @@ describe('mitre joins', () => {
     }
   });
 
-  // BUG: when a path vertex lands on a cell centre (here the crest of a symmetric wave, at x = 82.5) the bisector runs through cell centres and both neighbouring segments reject those cells: a 3-cell unraked gap on the centre line.
-  it.fails('a symmetric wave whose crest vertex sits on a cell centre has no holes', () => {
+  // Regression (was a bug): when a path vertex lands on a cell centre (here the crest of a symmetric wave, at x = 82.5) the bisector runs through cell centres and both neighbouring segments reject those cells: a 3-cell unraked gap on the centre line.
+  it('a symmetric wave whose crest vertex sits on a cell centre has no holes', () => {
     const cf = countingField(400, 300);
     const s = wave(20, 380, 150, 40, 250);
     stamp(cf.field, BOARD, s);
@@ -281,8 +287,8 @@ describe('mitre joins', () => {
     }
   });
 
-  // BUG: mitre ownership tests at a shared vertex are evaluated in two different frames, so cells on a bisector can be rejected by both segments.
-  it.fails('a large circle leaves no unwritten cell inside its band', () => {
+  // Regression (was a bug): mitre ownership tests at a shared vertex are evaluated in two different frames, so cells on a bisector can be rejected by both segments.
+  it('a large circle leaves no unwritten cell inside its band', () => {
     const cf = countingField(400, 300);
     const s = buildPath(ellipse(200, 150, 80, 80, 12), true);
     stamp(cf.field, BOARD, s, true);
@@ -290,8 +296,52 @@ describe('mitre joins', () => {
     expect(c.holes, c.where.join(' ')).toBe(0);
   });
 
-  // BUG: same root cause — on a 45° straight stroke cells on the joins between flattened segments are written twice.
-  it.fails('a straight diagonal stroke writes each cell once', () => {
+  // Regression (was a bug): same root cause — on a 45° straight stroke cells on the joins between flattened segments are written twice.
+  it('gentle random loops and lines, on and off cell centres: no holes, no double writes', () => {
+    const rnd = rng(808);
+    for (let k = 0; k < 12; k++) {
+      const cf = countingField(300, 300);
+      // Snap some centres and vertices to cell centres or edges: the old failure cases.
+      const snap = (v: number): number =>
+        k % 3 === 0 ? Math.floor(v) + 0.5 : k % 3 === 1 ? Math.round(v) : v;
+      let s: number[];
+      let closed = false;
+      if (k % 2 === 0) {
+        const r = uniform(rnd, 60, 110);
+        s = buildPath(
+          ellipse(
+            snap(uniform(rnd, 120, 180)),
+            snap(uniform(rnd, 120, 180)),
+            r,
+            r * uniform(rnd, 0.8, 1),
+            int(rnd, 8, 16),
+            uniform(rnd, 0, 6),
+          ),
+          true,
+        );
+        closed = true;
+      } else {
+        const a = uniform(rnd, 0, Math.PI);
+        const L = 120;
+        s = buildPath(
+          [
+            snap(150 - Math.cos(a) * L),
+            snap(150 - Math.sin(a) * L),
+            snap(150),
+            snap(150),
+            snap(150 + Math.cos(a) * L),
+            snap(150 + Math.sin(a) * L),
+          ],
+          false,
+        );
+      }
+      stamp(cf.field, BOARD, s, closed);
+      const c = coverage(cf, s, closed, profileFor(BOARD).half);
+      expect(c.holes + c.multi, `case ${k}: ${c.where.join(' ')}`).toBe(0);
+    }
+  });
+
+  it('a straight diagonal stroke writes each cell once', () => {
     const cf = countingField(400, 400);
     const s = buildPath([20, 20, 380, 380], false);
     stamp(cf.field, BOARD, s);
@@ -478,8 +528,8 @@ describe('closed paths', () => {
     }
   });
 
-  // BUG: a loop whose last control point repeats its first gets a zero-length closing segment; its neighbours fall back to square cuts, leaving a notch and an overlap at the seam.
-  it.fails('a loop that returns to its start point is seamless', () => {
+  // Regression (was a bug): a loop whose last control point repeats its first gets a zero-length closing segment; its neighbours fall back to square cuts, leaving a notch and an overlap at the seam.
+  it('a loop that returns to its start point is seamless', () => {
     const cf = countingField(400, 300);
     const stroke = strokeFromPoints([...ellipse(200, 150, 110, 80, 8), 310, 150], true);
     const s = strokePath(stroke);

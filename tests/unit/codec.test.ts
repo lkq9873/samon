@@ -10,20 +10,26 @@ import {
   opsToTextSync,
   toBase64Url,
 } from '../../src/core/codec';
-import { FIELD_H, FIELD_W, POINT_MARGIN, Q } from '../../src/core/constants';
+import {
+  FIELD_H,
+  FIELD_W,
+  MAX_DECODED_BYTES,
+  MAX_WORK,
+  POINT_MARGIN,
+  Q,
+} from '../../src/core/constants';
 import { Garden } from '../../src/core/garden';
-import { strokeFromPoints, strokePath } from '../../src/core/ops';
+import { measureOps, strokeFromPoints } from '../../src/core/ops';
 import type { Op } from '../../src/core/ops';
-import { pathLength } from '../../src/core/path';
 import { islandsGarden } from '../../src/core/presets';
-import { RAKE_MAX_TINES, toolWidth } from '../../src/core/stamp';
+import { RAKE_MAX_TINES } from '../../src/core/stamp';
 import { sanitizeStone } from '../../src/core/stones';
 import { int, randomOps, rng, stateOf } from './helpers';
 import type { Rng } from './helpers';
 
 vi.setConfig({ testTimeout: 30_000 });
 
-const MAX_DECODED_BYTES = 2 * 1024 * 1024;
+// Not exported by the codec: the longest text it accepts.
 const MAX_TEXT_LENGTH = 3 * 1024 * 1024;
 
 function expectFormatError(fn: () => unknown): void {
@@ -153,37 +159,40 @@ describe('binary round trip', () => {
 });
 
 describe('what the garden accepts survives sharing', () => {
-  // BUG: Garden.apply/load accept and sanitise (round) fractional stone fields, but encodeOps truncates them (varuint floors, u8/u16 mask), so a shared link places the stone elsewhere.
-  it.fails(
-    'a stone added with fractional fields lands in the same place after a round trip',
-    () => {
-      const ops: Op[] = [
-        {
-          type: 'addStone',
-          stone: { id: 1, x: 100.6, y: 200.6, size: 30.7, rot: 3, seed: 5.7, kind: 0, moss: 0 },
-        },
-      ];
-      const a = new Garden();
-      a.load(ops);
-      a.load(decodeOps(encodeOps(a.ops)));
-      const shared = a.stones[0];
-      const b = new Garden();
-      b.load(ops);
-      expect(shared).toEqual(b.stones[0]);
-    },
-  );
+  // Regression (was a bug): Garden.apply/load accept and sanitise (round) fractional stone fields, but encodeOps truncates them (varuint floors, u8/u16 mask), so a shared link places the stone elsewhere.
+  it('a stone added with fractional fields lands in the same place after a round trip', () => {
+    const ops: Op[] = [
+      {
+        type: 'addStone',
+        stone: { id: 1, x: 100.6, y: 200.6, size: 30.7, rot: 3, seed: 5.7, kind: 0, moss: 0 },
+      },
+    ];
+    const a = new Garden();
+    a.load(ops);
+    a.load(decodeOps(encodeOps(a.ops)));
+    const shared = a.stones[0];
+    const b = new Garden();
+    b.load(ops);
+    expect(shared).toEqual(b.stones[0]);
+  });
 
-  // BUG: the garden stamps any tool it is given, but the codec quantises it (board width to even numbers, spacing to halves, tines/width clamped), so odd-width boards replay differently from a link.
-  it.fails('a board of odd width keeps its width through the codec', () => {
+  // Regression (was a bug): the garden stamped any tool it was given, but the codec quantised it, so odd-width boards replayed differently from a link. Now the garden logs and stamps the canonical tool.
+  it('a board of odd width is stamped, logged and shared with the same canonical width', () => {
     const ops: Op[] = [
       {
         type: 'rake',
         tool: { kind: 'board', width: 33 },
-        strokes: [strokeFromPoints([100, 100, 400, 100])],
+        strokes: [strokeFromPoints([100, 100, 400, 130])],
       },
     ];
-    const back = decodeOps(encodeOps(ops));
-    expect(back[0].type === 'rake' && back[0].tool).toEqual({ kind: 'board', width: 33 });
+    const a = new Garden();
+    a.load(ops);
+    expect(a.ops[0].type === 'rake' && a.ops[0].tool).toEqual({ kind: 'board', width: 34 });
+    const back = decodeOps(encodeOps(a.ops));
+    expect(back).toEqual(a.ops);
+    const b = new Garden();
+    b.load(back);
+    expect(stateOf(b)).toEqual(stateOf(a));
   });
 
   it('out-of-range stone sizes are clamped, not wrapped, when the stone was sanitised first', () => {
@@ -453,8 +462,8 @@ describe('malformed binary input', () => {
 });
 
 describe('cost of decoded logs', () => {
-  // BUG: decodeOps bounds point counts but not path length, so a tiny link can demand hours of stamping (measured: a 506-byte payload of 100 board zig-zags across the bed takes ~1.4 s to apply; 2 MB scales to ~1.5 h).
-  it.fails('a small payload cannot demand unbounded stamping work', () => {
+  // Regression (was a bug): decodeOps bounds point counts but not path length, so a tiny link can demand hours of stamping (measured: a 506-byte payload of 100 board zig-zags across the bed takes ~1.4 s to apply; 2 MB scales to ~1.5 h).
+  it('a small payload cannot demand unbounded stamping work', async () => {
     const pts: number[] = [];
     for (let i = 0; i < 2000; i++)
       pts.push(i % 2 ? -POINT_MARGIN : FIELD_W + POINT_MARGIN, (i * 37) % FIELD_H);
@@ -463,15 +472,12 @@ describe('cost of decoded logs', () => {
     ];
     const bytes = encodeOps(ops);
     expect(bytes.length).toBeLessThan(16 * 1024);
-    const res = tryDecode(bytes);
-    if (res instanceof GardenFormatError) return;
-    // Work in cell-units swept: 100 full-bed passes of the widest board is plenty for any real garden.
-    let work = 0;
-    for (const op of res) {
-      if (op.type !== 'rake') continue;
-      for (const s of op.strokes) work += pathLength(strokePath(s), s.closed) * toolWidth(op.tool);
-    }
-    expect(work).toBeLessThan(100 * FIELD_W * FIELD_H);
+    expect(measureOps(ops).work).toBeGreaterThan(MAX_WORK);
+    expectFormatError(() => decodeOps(bytes));
+    // Compressed into a link it is only a few hundred characters.
+    const text = 'z' + toBase64Url(deflateRawSync(bytes));
+    expect(text.length).toBeLessThan(1024);
+    await expectFormatErrorAsync(opsFromText(text));
   });
 });
 

@@ -7,17 +7,35 @@
  * (a shared link, saved work) only has them for its last few steps. Beyond
  * those, undo rebuilds the garden from the log — slower, but always
  * available — and takes fresh snapshots as it goes.
+ *
+ * Every operation is logged and carried out in canonical form
+ * (`canonicalOp`), so the live garden, the garden rebuilt from its log, and
+ * the garden decoded from a link are always identical.
  */
 
-import { MAX_STONES, MAX_UNDO_BYTES, MAX_UNDO_STEPS, TILE } from './constants';
+import {
+  MAX_POINTS_PER_STROKE,
+  MAX_STONES,
+  MAX_STROKE_LENGTH,
+  MAX_UNDO_BYTES,
+  MAX_UNDO_STEPS,
+  TILE,
+} from './constants';
 import { Field } from './field';
 import type { FlushResult, TileSnapshot } from './field';
-import { strokeFromPoints, strokePath } from './ops';
+import { canonicalOp, strokeFromPoints, strokePath } from './ops';
 import type { Op } from './ops';
 import { PathBuilder, pathLength, simplifyPath } from './path';
-import { PathStamper, profileFor } from './stamp';
+import { PathStamper, canonicalTool, profileFor } from './stamp';
 import type { Tool } from './stamp';
-import { cloneStone, sanitizeStone, stoneExtent, stoneHit, stoneSprite } from './stones';
+import {
+  STONE_MAX_ID,
+  cloneStone,
+  sanitizeStone,
+  stoneExtent,
+  stoneHit,
+  stoneSprite,
+} from './stones';
 import type { Stone } from './stones';
 
 /** While drawing, a path point is taken every time the tool moves this far (units). */
@@ -108,17 +126,39 @@ export class Garden {
 
   // ── Editing ──────────────────────────────────────────────────────────────
 
-  /** Apply an operation, recording what is needed to undo it. */
+  /**
+   * Apply an operation (in its canonical form), recording what is needed to
+   * undo it. If carrying it out fails, the garden is put back as it was, the
+   * log is left alone, and the error is rethrown.
+   */
   apply(op: Op): void {
     if (this.busy) throw new Error('Garden: busy');
-    this.field.beginCapture();
-    const stonesBefore = op.type === 'rake' ? null : this.stoneList.map(cloneStone);
-    this.execute(op);
-    this.commit(op, this.field.endCapture(), stonesBefore);
+    const c = canonicalOp(op);
+    const entry = this.perform(c);
+    this.commit(entry);
   }
 
-  private commit(op: Op, tiles: TileSnapshot, stonesBefore: Stone[] | null): void {
-    this.entries.push({ op, tiles, stonesBefore });
+  /** Execute a canonical op under capture; on failure undo its partial effect. */
+  private perform(op: Op): Entry {
+    this.field.beginCapture();
+    const stonesBefore = op.type === 'rake' ? null : this.stoneList.map(cloneStone);
+    let ok = false;
+    let tiles: TileSnapshot;
+    try {
+      this.execute(op);
+      ok = true;
+    } finally {
+      tiles = this.field.endCapture();
+      if (!ok) {
+        this.field.restore(tiles);
+        if (stonesBefore) this.setStones(stonesBefore);
+      }
+    }
+    return { op, tiles, stonesBefore };
+  }
+
+  private commit(entry: Entry): void {
+    this.entries.push(entry);
     this.redoStack.length = 0;
     this.trimSnapshots();
     this.revision++;
@@ -134,30 +174,43 @@ export class Garden {
    */
   beginStroke(tool: Tool): LiveStroke {
     if (this.busy) throw new Error('Garden: busy');
-    this.busy = true;
+    // Copied and made canonical up front: later changes to the caller's
+    // object do not reach the stroke, and a bad tool fails before anything
+    // is locked.
+    const canonical = canonicalTool(tool);
+    const profile = profileFor(canonical);
     const field = this.field;
     field.beginCapture();
+    this.busy = true;
 
     const builder = new PathBuilder();
-    const stamper = new PathStamper(field, profileFor(tool), builder.samples, false);
+    const stamper = new PathStamper(field, profile, builder.samples, false);
     const raw: number[] = [];
+    /** Length of the path through `raw`. */
+    let fed = 0;
+    let full = false;
     let headX = 0;
     let headY = 0;
     let open = true;
 
-    const push = (x: number, y: number): void => {
-      raw.push(x, y);
-      builder.add(x, y);
-      stamper.advance(false);
-    };
-
     return {
       add: (x: number, y: number): void => {
-        if (!open) return;
+        if (!open || full || !Number.isFinite(x) || !Number.isFinite(y)) return;
+        const n = raw.length;
+        const d = n === 0 ? 0 : Math.hypot(x - raw[n - 2], y - raw[n - 1]);
+        // The stroke stops growing at MAX_STROKE_LENGTH (see `hasRoom`).
+        if (fed + d > MAX_STROKE_LENGTH) {
+          full = true;
+          return;
+        }
         headX = x;
         headY = y;
-        const n = raw.length;
-        if (n === 0 || Math.hypot(x - raw[n - 2], y - raw[n - 1]) >= LIVE_STEP) push(x, y);
+        if (n === 0 || d >= LIVE_STEP) {
+          raw.push(x, y);
+          fed += d;
+          builder.add(x, y);
+          stamper.advance(false);
+        }
       },
       end: (): boolean => {
         if (!open) return false;
@@ -169,9 +222,15 @@ export class Garden {
         }
         // Undo the provisional marks, then lay down the stored form of the stroke.
         field.restore(field.endCapture());
-        const stroke = strokeFromPoints(simplifyPath(raw, SIMPLIFY_TOLERANCE));
+        let tolerance = SIMPLIFY_TOLERANCE;
+        let simple = simplifyPath(raw, tolerance);
+        while (simple.length > MAX_POINTS_PER_STROKE * 2) {
+          tolerance *= 2;
+          simple = simplifyPath(raw, tolerance);
+        }
+        const stroke = strokeFromPoints(simple);
         if (stroke.pts.length < 4) return false;
-        this.apply({ type: 'rake', tool, strokes: [stroke] });
+        this.apply({ type: 'rake', tool: canonical, strokes: [stroke] });
         return true;
       },
       cancel: (): void => {
@@ -199,11 +258,10 @@ export class Garden {
 
   redo(): boolean {
     if (!this.canRedo) return false;
-    const op = this.redoStack.pop()!;
-    this.field.beginCapture();
-    const stonesBefore = op.type === 'rake' ? null : this.stoneList.map(cloneStone);
-    this.execute(op);
-    this.entries.push({ op, tiles: this.field.endCapture(), stonesBefore });
+    const op = canonicalOp(this.redoStack[this.redoStack.length - 1]);
+    const entry = this.perform(op);
+    this.redoStack.pop();
+    this.entries.push(entry);
     this.trimSnapshots();
     this.revision++;
     return true;
@@ -212,7 +270,7 @@ export class Garden {
   /** Replace the whole garden with the result of `ops` (clears undo history). */
   load(ops: readonly Op[]): void {
     if (this.busy) throw new Error('Garden: busy');
-    this.entries = ops.map((op) => ({ op, tiles: null, stonesBefore: null }));
+    this.entries = ops.map((op) => ({ op: canonicalOp(op), tiles: null, stonesBefore: null }));
     this.redoStack.length = 0;
     this.rebuild();
     this.revision++;
@@ -238,7 +296,8 @@ export class Garden {
     return this.run(ops, 0);
   }
 
-  private run(ops: readonly Op[], snapshotFrom: number): Replay {
+  private run(raw: readonly Op[], snapshotFrom: number): Replay {
+    const ops = raw.map(canonicalOp);
     this.busy = true;
     this.redoStack.length = 0;
     this.revision++;
@@ -280,9 +339,12 @@ export class Garden {
     return this.stoneList.find((s) => s.id === id) ?? null;
   }
 
+  /** The smallest positive id no stone uses. */
   nextStoneId(): number {
+    const used = new Set<number>();
+    for (const s of this.stoneList) used.add(s.id);
     let id = 1;
-    for (const s of this.stoneList) if (s.id >= id) id = s.id + 1;
+    while (used.has(id) && id < STONE_MAX_ID) id++;
     return id;
   }
 
@@ -296,6 +358,7 @@ export class Garden {
    * or call `previewStone(original)` again to put it back.
    */
   previewStone(stone: Stone): void {
+    if (this.busy) return;
     const i = this.stoneList.findIndex((s) => s.id === stone.id);
     if (i < 0) return;
     this.invalidateStone(this.stoneList[i]);
@@ -305,12 +368,17 @@ export class Garden {
 
   /** Record the difference between `original` and the previewed stone as an edit. */
   commitStone(original: Stone): void {
+    if (this.busy) return;
     const current = this.stoneById(original.id);
     if (!current) return;
     const stonesBefore = this.stoneList.map((s) =>
       s.id === original.id ? { ...original } : cloneStone(s),
     );
-    this.commit({ type: 'editStone', stone: cloneStone(current) }, new Map(), stonesBefore);
+    this.commit({
+      op: { type: 'editStone', stone: cloneStone(current) },
+      tiles: new Map(),
+      stonesBefore,
+    });
   }
 
   // ── Internals ────────────────────────────────────────────────────────────
@@ -320,6 +388,7 @@ export class Garden {
     switch (op.type) {
       case 'rake': {
         const profile = profileFor(op.tool);
+        if (op.fresh) field.resetSand();
         for (const stroke of op.strokes) {
           new PathStamper(field, profile, strokePath(stroke), stroke.closed).advance(true);
         }
@@ -437,7 +506,6 @@ export class Replay {
   private opBegun = false;
   private strokeIndex = 0;
   private stamper: PathStamper | null = null;
-  private path: number[] = [];
   private ended = false;
 
   constructor(
@@ -480,6 +548,9 @@ export class Replay {
         continue;
       }
       if (this.strokeIndex >= op.strokes.length) {
+        // A fresh op was drawn over the old sand for the animation; now lay
+        // down exactly what executing it gives (levelled, then raked).
+        if (op.fresh) this.host.execute(op);
         this.host.logged(op);
         this.opIndex++;
         this.opBegun = false;
@@ -488,18 +559,18 @@ export class Replay {
       }
       const stroke = op.strokes[this.strokeIndex];
       if (!this.stamper) {
-        this.path = strokePath(stroke);
         this.stamper = new PathStamper(
           this.host.field,
           profileFor(op.tool),
-          this.path,
+          strokePath(stroke),
           stroke.closed,
         );
       }
       const covered = this.stamper.advance(true, budget);
       this.progress += covered;
       budget -= Math.max(covered, 0.5);
-      this.pose = poseAt(this.path, this.stamper.segmentsDone, stroke.closed, op.tool);
+      const head = this.stamper.head;
+      this.pose = head ? { ...head, tool: op.tool } : null;
       if (this.stamper.done(true)) {
         this.stamper = null;
         this.strokeIndex++;
@@ -521,15 +592,4 @@ export class Replay {
     this.progress = this.total;
     this.host.finished();
   }
-}
-
-/** Pose of the tool after `segments` segments of a flattened path. */
-function poseAt(path: number[], segments: number, closed: boolean, tool: Tool): ToolPose | null {
-  const count = path.length >> 1;
-  if (count < 2 || segments < 1) return null;
-  const b = closed ? segments % count : Math.min(segments, count - 1);
-  const a = closed ? (segments - 1) % count : Math.min(segments, count - 1) - 1;
-  const x = path[b * 2];
-  const y = path[b * 2 + 1];
-  return { x, y, angle: Math.atan2(y - path[a * 2 + 1], x - path[a * 2]), tool };
 }

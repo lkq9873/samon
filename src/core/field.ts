@@ -24,13 +24,28 @@ export type TileSnapshot = Map<number, Float32Array>;
 export interface FlushResult {
   /** Region whose composite changed. */
   rect: Rect;
-  /** Tallest surface (old or new) in the region — bounds how far shadows moved. */
+  /** Tallest surface, old or new, in the region — bounds how far shadows moved. */
   maxH: number;
 }
 
 /** Undisturbed sand: almost flat, with the faintest swell and grain. */
 export function freshSand(i: number, j: number): number {
   return (fbm(i / 150, j / 150, 911, 3) - 0.5) * 0.5 + (hash01(i, j, 17) - 0.5) * 0.03;
+}
+
+/** Fresh sand for the whole bed, computed once and copied from then on. */
+let freshCache: Float32Array | null = null;
+
+function freshBed(): Float32Array {
+  if (!freshCache) {
+    const bed = new Float32Array(FIELD_W * FIELD_H);
+    for (let j = 0; j < FIELD_H; j++) {
+      const row = j * FIELD_W;
+      for (let i = 0; i < FIELD_W; i++) bed[row + i] = freshSand(i, j);
+    }
+    freshCache = bed;
+  }
+  return freshCache;
 }
 
 export class Field {
@@ -56,23 +71,37 @@ export class Field {
   }
 
   private fillFresh(): void {
-    const { w, h, sand } = this;
-    for (let j = 0; j < h; j++) {
-      const row = j * w;
-      for (let i = 0; i < w; i++) sand[row + i] = freshSand(i, j);
-    }
+    this.sand.set(freshBed());
   }
 
   /**
-   * Declare that sand in [x0, x1) × [y0, y1) is about to change.
-   * Must be called before writing. Out-of-range input is clipped.
+   * Snap [x0, x1) × [y0, y1) outward to whole cells and clip it to the bed.
+   * Returns false if nothing is left (or the input was not a number).
    */
-  touch(x0: number, y0: number, x1: number, y1: number): void {
-    if (x0 < 0) x0 = 0;
-    if (y0 < 0) y0 = 0;
-    if (x1 > this.w) x1 = this.w;
-    if (y1 > this.h) y1 = this.h;
-    if (x1 <= x0 || y1 <= y0) return;
+  private clipRect(x0: number, y0: number, x1: number, y1: number): boolean {
+    x0 = Math.max(Math.floor(x0), 0);
+    y0 = Math.max(Math.floor(y0), 0);
+    x1 = Math.min(Math.ceil(x1), this.w);
+    y1 = Math.min(Math.ceil(y1), this.h);
+    if (!(x1 > x0 && y1 > y0)) return false;
+    const r = this.clipped;
+    r.x0 = x0;
+    r.y0 = y0;
+    r.x1 = x1;
+    r.y1 = y1;
+    return true;
+  }
+
+  private readonly clipped: Rect = { x0: 0, y0: 0, x1: 0, y1: 0 };
+
+  /**
+   * Declare that sand in [x0, x1) × [y0, y1) is about to change.
+   * Must be called before writing. The rect is rounded outward to whole
+   * cells and clipped to the bed.
+   */
+  touch(rx0: number, ry0: number, rx1: number, ry1: number): void {
+    if (!this.clipRect(rx0, ry0, rx1, ry1)) return;
+    const { x0, y0, x1, y1 } = this.clipped;
     this.addPending(x0, y0, x1, y1);
     if (!this.capture) return;
     const tx0 = (x0 / TILE) | 0;
@@ -91,12 +120,9 @@ export class Field {
 
   /** Mark a region for re-compositing without it being a sand edit. */
   invalidate(x0: number, y0: number, x1: number, y1: number): void {
-    if (x0 < 0) x0 = 0;
-    if (y0 < 0) y0 = 0;
-    if (x1 > this.w) x1 = this.w;
-    if (y1 > this.h) y1 = this.h;
-    if (x1 <= x0 || y1 <= y0) return;
-    this.addPending(x0, y0, x1, y1);
+    if (!this.clipRect(x0, y0, x1, y1)) return;
+    const r = this.clipped;
+    this.addPending(r.x0, r.y0, r.x1, r.y1);
   }
 
   private addPending(x0: number, y0: number, x1: number, y1: number): void {
@@ -177,7 +203,9 @@ export class Field {
       for (let i = r.x0; i < r.x1; i++) {
         const idx = row + i;
         if (height[idx] > maxH) maxH = height[idx];
-        height[idx] = sand[idx];
+        const v = sand[idx];
+        if (v > maxH) maxH = v;
+        height[idx] = v;
         const m = idx * MAT_CHANNELS;
         mat[m] = 0;
         mat[m + 1] = 0;
@@ -207,7 +235,9 @@ export class Field {
           const cur = height[idx];
           // Moss blankets the sand: it never dips below what it covers.
           const top = Math.max(sp.mossH[srow + i], cur * 0.25 + 0.4);
-          height[idx] = cur + (top - cur) * c;
+          const mossy = cur + (top - cur) * c;
+          height[idx] = mossy;
+          if (mossy > maxH) maxH = mossy;
           const m = idx * MAT_CHANNELS + 1;
           if (cover > mat[m]) mat[m] = cover;
         }

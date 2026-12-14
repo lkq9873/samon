@@ -22,7 +22,11 @@ function pitchOf(rake: Rake): number {
   return rake.tines * rake.spacing;
 }
 
-/** Straight parallel passes across the whole bed, at `angle` radians (0 = left to right). */
+/**
+ * Straight parallel passes across the whole bed, at `angle` radians (0 = left
+ * to right). The op is `fresh`: it levels the sand first, so it looks the same
+ * whatever was there.
+ */
 export function linesPattern(rake: Rake, angle: number): Op {
   const pitch = pitchOf(rake);
   const half = toolWidth(rake) / 2;
@@ -52,7 +56,7 @@ export function linesPattern(rake: Rake, angle: number): Op {
       ]),
     );
   }
-  return { type: 'rake', tool: rake, strokes };
+  return { type: 'rake', tool: rake, strokes, fresh: true };
 }
 
 /**
@@ -62,7 +66,7 @@ export function linesPattern(rake: Rake, angle: number): Op {
  */
 const MAX_WAVE_SLOPE = 0.2;
 
-/** Horizontal passes that undulate like slow water. */
+/** Horizontal passes that undulate like slow water, over levelled sand (`fresh`). */
 export function wavesPattern(rake: Rake, amplitude = 10, wavelength = 320): Op {
   wavelength = clamp(wavelength, 120, 1200);
   amplitude = clamp(amplitude, 0, (MAX_WAVE_SLOPE * wavelength) / TAU);
@@ -81,7 +85,7 @@ export function wavesPattern(rake: Rake, amplitude = 10, wavelength = 320): Op {
     if (k % 2 === 1) reversePairs(pts);
     strokes.push(strokeFromPoints(pts));
   }
-  return { type: 'rake', tool: rake, strokes };
+  return { type: 'rake', tool: rake, strokes, fresh: true };
 }
 
 function reversePairs(pts: number[]): void {

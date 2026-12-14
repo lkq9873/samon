@@ -119,8 +119,8 @@ describe('linesPattern', () => {
     }
   });
 
-  // BUG: where two passes meet, the seam ridge lies exactly at |u| = crest for both passes, and the stamper treats k >= bermFrom (= floor(crest·8)) as raise-only, so on previously raised sand those seam cells keep their old height.
-  it.fails('repaints every cell into the groove pattern even over coarsely raked sand', () => {
+  // Regression (was a bug): where two passes meet, the seam ridge lies exactly at |u| = crest for both passes, and the stamper treats k >= bermFrom (= floor(crest·8)) as raise-only, so on previously raised sand those seam cells keep their old height.
+  it('repaints every cell into the groove pattern even over coarsely raked sand', () => {
     field.sand.set(pristine);
     stampOp(linesPattern({ kind: 'rake', tines: 7, spacing: 24 }, Math.PI / 2));
     stampOp(linesPattern(DEFAULT_RAKE, -Math.PI / 5));

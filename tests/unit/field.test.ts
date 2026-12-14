@@ -252,15 +252,15 @@ describe('flush', () => {
     expect(field.flush([])!.maxH).toBeGreaterThanOrEqual(7);
   });
 
-  // BUG: Field.flush computes maxH from the old heights only; newly raised sand in the region is ignored.
-  it.fails('maxH covers the new surface of the region', () => {
+  // Regression (was a bug): Field.flush computes maxH from the old heights only; newly raised sand in the region is ignored.
+  it('maxH covers the new surface of the region', () => {
     field.touch(10, 10, 20, 20);
     for (let j = 10; j < 20; j++) for (let i = 10; i < 20; i++) field.sand[j * FIELD_W + i] = 7;
     expect(field.flush([])!.maxH).toBeGreaterThanOrEqual(7);
   });
 
-  // BUG: touch()/invalidate() do not round fractional coordinates outward, so flush() indexes the typed arrays with fractions and silently skips the region.
-  it.fails('a fractional touch still re-composites the cells it covers', () => {
+  // Regression (was a bug): touch()/invalidate() do not round fractional coordinates outward, so flush() indexes the typed arrays with fractions and silently skips the region.
+  it('a fractional touch still re-composites the cells it covers', () => {
     field.sand[10 * FIELD_W + 10] = 9;
     field.touch(10.5, 10.5, 11.5, 11.5);
     field.flush([]);

@@ -8,6 +8,7 @@
  *   rake         1  tines:u8  size:u8  strokeCount:varuint  stroke*
  *                   (tines = 0 means a smoothing board; size is spacing × 2
  *                    for a rake and width ÷ 2 for a board)
+ *   fresh rake   6  as rake; the sand is levelled before the strokes
  *     stroke        (pointCount << 1 | closed):varuint
  *                   first point as zigzag varints, then zigzag deltas
  *   addStone     2  stone
@@ -20,12 +21,29 @@
  * As text, the bytes are deflated when that helps and written as unpadded
  * base64url behind a one-letter marker: "a" = raw, "z" = deflate-raw.
  *
+ * Ops are always written in canonical form (`canonicalOp`), so decoding what
+ * was encoded gives back exactly the canonical ops.
+ *
  * Everything decoded here comes from a URL, i.e. from strangers: every count
- * is bounded and every value clamped before use.
+ * is bounded, every value clamped, and the stamping work a log asks for is
+ * capped (MAX_WORK in all, MAX_OP_WORK for one operation) before any of it is
+ * carried out.
  */
 
-import { FIELD_H, FIELD_W, MAX_STONES, POINT_MARGIN, Q } from './constants';
+import {
+  FIELD_H,
+  FIELD_W,
+  MAX_DECODED_BYTES,
+  MAX_OPS,
+  MAX_POINTS_PER_STROKE,
+  MAX_STONE_ADDS,
+  MAX_STROKES_PER_OP,
+  MAX_TOTAL_POINTS,
+  MAX_OP_WORK,
+  MAX_WORK,
+} from './constants';
 import { clamp } from './math';
+import { POINT_MAX_X, POINT_MAX_Y, POINT_MIN_X, POINT_MIN_Y, canonicalOp, opWork } from './ops';
 import type { Op, Stroke } from './ops';
 import {
   BOARD_MAX_WIDTH,
@@ -33,7 +51,6 @@ import {
   RAKE_MAX_SPACING,
   RAKE_MAX_TINES,
   RAKE_MIN_SPACING,
-  RAKE_MIN_TINES,
 } from './stamp';
 import type { Tool } from './stamp';
 import { sanitizeStone } from './stones';
@@ -45,15 +62,8 @@ const TAG_ADD_STONE = 2;
 const TAG_EDIT_STONE = 3;
 const TAG_REMOVE_STONE = 4;
 const TAG_RESET = 5;
+const TAG_FRESH_RAKE = 6;
 
-/** Most operations a garden may hold and still be saved or shared. */
-export const MAX_OPS = 4000;
-const MAX_STROKES_PER_OP = 2000;
-const MAX_POINTS_PER_STROKE = 6000;
-/** Most path points a garden may hold and still be saved or shared. */
-export const MAX_TOTAL_POINTS = 400_000;
-/** Largest decoded payload accepted, in bytes (guards against decompression bombs). */
-const MAX_DECODED_BYTES = 2 * 1024 * 1024;
 /** Longest text accepted at all. */
 const MAX_TEXT_LENGTH = 3 * 1024 * 1024;
 
@@ -139,13 +149,14 @@ class Reader {
   }
 }
 
+/** Write a canonical tool. */
 function writeTool(w: Writer, tool: Tool): void {
   if (tool.kind === 'rake') {
-    w.u8(clamp(Math.round(tool.tines), RAKE_MIN_TINES, RAKE_MAX_TINES));
-    w.u8(Math.round(clamp(tool.spacing, RAKE_MIN_SPACING, RAKE_MAX_SPACING) * 2));
+    w.u8(tool.tines);
+    w.u8(tool.spacing * 2);
   } else {
     w.u8(0);
-    w.u8(Math.round(clamp(tool.width, BOARD_MIN_WIDTH, BOARD_MAX_WIDTH) / 2));
+    w.u8(tool.width / 2);
   }
 }
 
@@ -194,10 +205,11 @@ function readStone(r: Reader): Stone {
 export function encodeOps(ops: readonly Op[]): Uint8Array {
   const w = new Writer();
   w.u8(VERSION);
-  for (const op of ops) {
+  for (const raw of ops) {
+    const op = canonicalOp(raw);
     switch (op.type) {
       case 'rake': {
-        w.u8(TAG_RAKE);
+        w.u8(op.fresh ? TAG_FRESH_RAKE : TAG_RAKE);
         writeTool(w, op.tool);
         w.varuint(op.strokes.length);
         for (const stroke of op.strokes) {
@@ -244,19 +256,25 @@ export function decodeOps(bytes: Uint8Array): Op[] {
   const version = r.u8();
   if (version !== VERSION) throw new GardenFormatError(`unsupported version ${version}`);
 
-  const minX = -POINT_MARGIN * Q;
-  const maxX = (FIELD_W + POINT_MARGIN) * Q;
-  const minY = -POINT_MARGIN * Q;
-  const maxY = (FIELD_H + POINT_MARGIN) * Q;
-
   const ops: Op[] = [];
   let totalPoints = 0;
   let stoneAdds = 0;
+  let work = 0;
+  const push = (op: Op): void => {
+    const c = canonicalOp(op);
+    // Summed op by op, exactly as measureOps does.
+    const w = opWork(c);
+    if (w > MAX_OP_WORK) throw new GardenFormatError('operation too large');
+    work += w;
+    if (work > MAX_WORK) throw new GardenFormatError('too much work');
+    ops.push(c);
+  };
   while (!r.eof) {
     if (ops.length >= MAX_OPS) throw new GardenFormatError('too many operations');
     const tag = r.u8();
     switch (tag) {
-      case TAG_RAKE: {
+      case TAG_RAKE:
+      case TAG_FRESH_RAKE: {
         const tool = readTool(r);
         const count = r.varuint();
         if (count > MAX_STROKES_PER_OP) throw new GardenFormatError('too many strokes');
@@ -271,30 +289,28 @@ export function decodeOps(bytes: Uint8Array): Op[] {
           let x = 0;
           let y = 0;
           for (let i = 0; i < n; i++) {
-            x = clamp(x + r.varint(), minX, maxX);
-            y = clamp(y + r.varint(), minY, maxY);
+            x = clamp(x + r.varint(), POINT_MIN_X, POINT_MAX_X);
+            y = clamp(y + r.varint(), POINT_MIN_Y, POINT_MAX_Y);
             pts[i * 2] = x;
             pts[i * 2 + 1] = y;
           }
-          const closed = head % 2 === 1;
-          // A stroke needs two points to leave a mark, a loop needs three.
-          if (n >= (closed ? 3 : 2)) strokes.push({ pts, closed });
+          strokes.push({ pts, closed: head % 2 === 1 });
         }
-        ops.push({ type: 'rake', tool, strokes });
+        push({ type: 'rake', tool, strokes, fresh: tag === TAG_FRESH_RAKE });
         break;
       }
       case TAG_ADD_STONE:
-        if (++stoneAdds > MAX_STONES * 8) throw new GardenFormatError('too many stones');
-        ops.push({ type: 'addStone', stone: readStone(r) });
+        if (++stoneAdds > MAX_STONE_ADDS) throw new GardenFormatError('too many stones');
+        push({ type: 'addStone', stone: readStone(r) });
         break;
       case TAG_EDIT_STONE:
-        ops.push({ type: 'editStone', stone: readStone(r) });
+        push({ type: 'editStone', stone: readStone(r) });
         break;
       case TAG_REMOVE_STONE:
-        ops.push({ type: 'removeStone', id: r.varuint() });
+        push({ type: 'removeStone', id: r.varuint() });
         break;
       case TAG_RESET:
-        ops.push({ type: 'reset', keepStones: (r.u8() & 1) === 1 });
+        push({ type: 'reset', keepStones: (r.u8() & 1) === 1 });
         break;
       default:
         throw new GardenFormatError(`unknown operation ${tag}`);

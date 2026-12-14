@@ -9,6 +9,7 @@ import {
 import { Garden } from '../../src/core/garden';
 import { compactOps, strokeFromPoints } from '../../src/core/ops';
 import type { Op } from '../../src/core/ops';
+import { PathStamper } from '../../src/core/stamp';
 import type { Stone } from '../../src/core/stones';
 import { expectBitEqual, int, randomOps, randomStone, rng, stateOf, uniform } from './helpers';
 import type { GardenState, Rng } from './helpers';
@@ -222,8 +223,8 @@ describe('compactOps', () => {
     ).toEqual([b]);
   });
 
-  // BUG: compactOps ignores MAX_STONES, so stones that Garden.execute rejected (the 25th add) reappear once another stone is removed.
-  it.fails('respects the stone limit like the garden does', () => {
+  // Regression (was a bug): compactOps ignores MAX_STONES, so stones that Garden.execute rejected (the 25th add) reappear once another stone is removed.
+  it('respects the stone limit like the garden does', () => {
     const ops: Op[] = [];
     for (let id = 1; id <= MAX_STONES + 1; id++) ops.push(stoneOp(id, 20 + id * 45));
     ops.push({ type: 'removeStone', id: 1 });
@@ -282,7 +283,7 @@ describe('stones in the garden', () => {
     expect(stateOf(g)).toEqual(before);
   });
 
-  it('stoneAt finds the topmost stone; nextStoneId is past the largest id', () => {
+  it('stoneAt finds the topmost stone; nextStoneId is the smallest free id', () => {
     const a: Stone = { id: 7, x: 300, y: 300, size: 40, rot: 0, seed: 1, kind: 2, moss: 0 };
     const b: Stone = { ...a, id: 3, seed: 2 };
     g.load([
@@ -291,7 +292,10 @@ describe('stones in the garden', () => {
     ]);
     expect(g.stoneAt(300.5, 300.5)?.id).toBe(3);
     expect(g.stoneAt(5, 5)).toBeNull();
-    expect(g.nextStoneId()).toBe(8);
+    // The smallest id not in use (ids 3 and 7 are).
+    expect(g.nextStoneId()).toBe(1);
+    g.load([stoneOp(1), stoneOp(2), stoneOp(4)]);
+    expect(g.nextStoneId()).toBe(3);
     g.load([]);
     expect(g.nextStoneId()).toBe(1);
   });
@@ -323,15 +327,69 @@ describe('stones in the garden', () => {
 });
 
 describe('robustness', () => {
-  // BUG: Garden.apply has no try/finally: if execute() throws (here profileFor on a negative board width), the field's capture is never ended and every later apply() throws "capture already in progress".
-  it.fails('a failing apply leaves the garden usable', () => {
+  // Regression (was a bug): Garden.apply had no try/finally: if execute() threw, the field's capture was never ended and every later apply() threw "capture already in progress".
+  it('a failing apply leaves the garden usable, unchanged and with its log intact', () => {
+    g.load([stoneOp(1), smallRake(rng(41))]);
+    const before = stateOf(g);
+    const log = g.ops;
+    const op: Op = {
+      type: 'rake',
+      tool: { kind: 'rake', tines: 5, spacing: 10 },
+      strokes: [strokeFromPoints([10, 10, 600, 300]), strokeFromPoints([10, 400, 900, 500])],
+    };
+    // The second stroke fails after the first has already been stamped.
+    const real = PathStamper.prototype.advance;
+    let calls = 0;
+    const spy = vi.spyOn(PathStamper.prototype, 'advance').mockImplementation(function (
+      this: PathStamper,
+      ...args: Parameters<PathStamper['advance']>
+    ) {
+      if (++calls === 2) throw new Error('boom');
+      return real.apply(this, args);
+    });
+    try {
+      expect(() => g.apply(op)).toThrow('boom');
+    } finally {
+      spy.mockRestore();
+    }
+    expect(calls).toBe(2);
+    expect(stateOf(g)).toEqual(before);
+    expect(g.ops).toEqual(log);
+    expect(g.isBusy).toBe(false);
+    // Still usable, and the op now applies exactly as it would have.
+    g.apply(op);
+    h.load([...log, op]);
+    expect(stateOf(g)).toEqual(stateOf(h));
+    expect(g.undo()).toBe(true);
+    expect(stateOf(g)).toEqual(before);
+  });
+
+  it('a failing stone op puts the stones back', () => {
+    g.load([stoneOp(1), stoneOp(2)]);
+    const before = stateOf(g);
+    const spy = vi.spyOn(g.field, 'invalidate').mockImplementationOnce(() => {});
+    spy.mockImplementationOnce(() => {
+      throw new Error('boom');
+    });
+    try {
+      // Fails after the stone has been replaced.
+      expect(() => g.apply({ type: 'editStone', stone: { ...g.stones[0], x: 700 } })).toThrow(
+        'boom',
+      );
+    } finally {
+      spy.mockRestore();
+    }
+    expect(stateOf(g)).toEqual(before);
+    expect(g.ops).toHaveLength(2);
+  });
+
+  it('a board of negative width is made canonical instead of failing', () => {
     g.load([]);
-    const bad: Op = {
+    g.apply({
       type: 'rake',
       tool: { kind: 'board', width: -100 },
       strokes: [strokeFromPoints([10, 10, 200, 10])],
-    };
-    expect(() => g.apply(bad)).toThrow();
-    expect(() => g.apply(stoneOp(1))).not.toThrow();
+    });
+    expect(g.ops[0].type === 'rake' && g.ops[0].tool).toEqual({ kind: 'board', width: 16 });
   });
 });

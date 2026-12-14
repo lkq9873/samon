@@ -276,12 +276,15 @@ export interface RandomOpsOptions {
   resetChance?: number;
   /** Stone ids are drawn from 1…maxStoneId. */
   maxStoneId?: number;
+  /** Chance that a rake op is `fresh` (levels the bed first; slow like a reset). */
+  freshChance?: number;
 }
 
 /** A random but valid, canonical operation log. */
 export function randomOps(rnd: Rng, count: number, opts: RandomOpsOptions = {}): Op[] {
   const resetChance = opts.resetChance ?? 0.05;
   const maxId = opts.maxStoneId ?? 20;
+  const freshChance = opts.freshChance ?? 0;
   const ops: Op[] = [];
   for (let k = 0; k < count; k++) {
     const r = rnd();
@@ -291,7 +294,10 @@ export function randomOps(rnd: Rng, count: number, opts: RandomOpsOptions = {}):
       const strokes: Stroke[] = [];
       const ns = int(rnd, 1, 3);
       for (let s = 0; s < ns; s++) strokes.push(randomStroke(rnd));
-      ops.push({ type: 'rake', tool: randomTool(rnd), strokes });
+      const op: Op = { type: 'rake', tool: randomTool(rnd), strokes };
+      // Only draw when asked, so existing seeds keep their sequences.
+      if (freshChance > 0 && rnd() < freshChance) op.fresh = true;
+      ops.push(op);
     } else if (r < 0.75) {
       ops.push({ type: 'addStone', stone: randomStone(rnd, int(rnd, 1, maxId)) });
     } else if (r < 0.9) {

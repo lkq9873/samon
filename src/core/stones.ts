@@ -275,7 +275,8 @@ function buildSprite(stone: Stone): StoneSprite {
         hasNormal[k] = 1;
       }
       if (rho < 1) {
-        const z = raw[pk] * scale;
+        // Round once, so maxH is exactly the tallest value stored.
+        const z = Math.fround(raw[pk] * scale);
         rockH[k] = z;
         if (z > maxH) maxH = z;
       }
@@ -342,16 +343,33 @@ export function cloneStone(s: Stone): Stone {
   return { ...s };
 }
 
-/** Clamp arbitrary numbers into a valid stone (used when decoding links). */
+/** Largest stone id; ids are small non-negative integers. */
+export const STONE_MAX_ID = 0xffff;
+
+/** A stone id as stored: a whole number in 0…STONE_MAX_ID (0 for garbage). */
+export function sanitizeStoneId(id: number): number {
+  // `+ 0` turns -0 into 0, so equal stones are also deep-equal.
+  return clamp(Number.isFinite(id) ? Math.floor(id) : 0, 0, STONE_MAX_ID) + 0;
+}
+
+/** `v` rounded (never -0), or `fallback` if it is not a finite number. */
+function finiteRound(v: number, fallback: number): number {
+  return Number.isFinite(v) ? Math.round(v) + 0 : fallback;
+}
+
+/**
+ * Clamp arbitrary numbers into a valid stone (used for every logged stone,
+ * and when decoding links). NaN and infinities fall back to sane defaults.
+ */
 export function sanitizeStone(s: Stone, fieldW: number, fieldH: number): Stone {
   return {
-    id: Math.max(0, Math.floor(s.id)),
-    x: clamp(Math.round(s.x), 0, fieldW - 1),
-    y: clamp(Math.round(s.y), 0, fieldH - 1),
-    size: clamp(Math.round(s.size), STONE_MIN_SIZE, STONE_MAX_SIZE),
-    rot: Math.round(s.rot) & 255,
-    seed: Math.round(s.seed) & 0xffff,
-    kind: clamp(Math.round(s.kind), 0, 2) as StoneKind,
-    moss: clamp(Math.round(s.moss), 0, MOSS_MAX),
+    id: sanitizeStoneId(s.id),
+    x: clamp(finiteRound(s.x, Math.floor(fieldW / 2)), 0, fieldW - 1),
+    y: clamp(finiteRound(s.y, Math.floor(fieldH / 2)), 0, fieldH - 1),
+    size: clamp(finiteRound(s.size, 30), STONE_MIN_SIZE, STONE_MAX_SIZE),
+    rot: finiteRound(s.rot, 0) & 255,
+    seed: finiteRound(s.seed, 0) & 0xffff,
+    kind: clamp(finiteRound(s.kind, 0), 0, 2) as StoneKind,
+    moss: clamp(finiteRound(s.moss, 0), 0, MOSS_MAX),
   };
 }

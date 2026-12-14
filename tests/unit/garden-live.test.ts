@@ -132,8 +132,8 @@ describe('live strokes', () => {
     expect(g.ops).toHaveLength(1);
   });
 
-  // BUG: beginStroke() logs the caller's tool object by reference (and apply() logs ops by reference), so mutating that object afterwards — e.g. a width slider editing the current tool — silently rewrites history: rebuilds, undo-by-rebuild and shared links use the new width.
-  it.fails('the logged stroke is not affected by later changes to the tool object', () => {
+  // Regression (was a bug): beginStroke() logs the caller's tool object by reference (and apply() logs ops by reference), so mutating that object afterwards — e.g. a width slider editing the current tool — silently rewrites history: rebuilds, undo-by-rebuild and shared links use the new width.
+  it('the logged stroke is not affected by later changes to the tool object', () => {
     g.load([]);
     const tool: Tool = { kind: 'board', width: 40 };
     expect(draw(g, tool, [200, 200, 300, 220, 400, 200])).toBe(true);
@@ -141,6 +141,19 @@ describe('live strokes', () => {
     if (tool.kind === 'board') tool.width = 200;
     h.load(g.ops);
     expect(stateOf(h)).toEqual(drawn);
+  });
+
+  it('log a canonical copy of the tool, and a bad tool fails nothing', () => {
+    g.load([]);
+    expect(draw(g, { kind: 'board', width: NaN }, [200, 200, 300, 220])).toBe(true);
+    expect(draw(g, { kind: 'rake', tines: 3.4, spacing: 7.3 }, [200, 300, 300, 320])).toBe(true);
+    const tools = g.ops.map((op) => op.type === 'rake' && op.tool);
+    expect(tools).toEqual([
+      { kind: 'board', width: 72 },
+      { kind: 'rake', tines: 3, spacing: 7.5 },
+    ]);
+    h.load(g.ops);
+    expect(stateOf(h)).toEqual(stateOf(g));
   });
 
   it('hold the garden busy until they end', () => {
@@ -197,6 +210,28 @@ describe('previewStone and commitStone', () => {
     g.commitStone({ ...stone, id: 77 });
     expect(stateOf(g)).toEqual(before);
     expect(g.ops).toHaveLength(1);
+  });
+
+  it('do nothing while a stroke holds the garden', () => {
+    g.load([{ type: 'addStone', stone }]);
+    const before = stateOf(g);
+    const live = g.beginStroke(RAKE);
+    g.previewStone({ ...stone, x: stone.x + 300 });
+    g.commitStone(stone);
+    live.cancel();
+    expect(stateOf(g)).toEqual(before);
+    expect(g.ops).toHaveLength(1);
+    // And while a replay does.
+    const r = g.replay([
+      { type: 'addStone', stone },
+      { type: 'rake', tool: RAKE, strokes: [strokeFromPoints([0, 0, 900, 700])] },
+    ]);
+    r.step(1);
+    g.previewStone({ ...stone, x: stone.x + 300 });
+    g.commitStone(stone);
+    r.finish();
+    expect(g.ops).toHaveLength(2);
+    expect(g.stones[0].x).toBe(stone.x);
   });
 
   it('previews are sanitised', () => {

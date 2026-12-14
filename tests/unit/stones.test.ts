@@ -205,8 +205,8 @@ describe('sanitizeStone', () => {
     expect(c).not.toBe(base);
   });
 
-  // BUG: sanitizeStone relies on clamp(), which passes NaN through (and Math.max(0, NaN) is NaN): NaN fields survive sanitising.
-  it.fails('turns NaN and infinities into valid numbers', () => {
+  // Regression (was a bug): sanitizeStone relies on clamp(), which passes NaN through (and Math.max(0, NaN) is NaN): NaN fields survive sanitising.
+  it('turns NaN and infinities into valid numbers', () => {
     const s = sanitizeStone(
       { id: NaN, x: NaN, y: Infinity, size: NaN, rot: NaN, seed: NaN, kind: NaN as 0, moss: NaN },
       FIELD_W,

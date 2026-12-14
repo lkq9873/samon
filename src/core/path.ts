@@ -158,22 +158,34 @@ export function buildPath(pts: ArrayLike<number>, closed: boolean): number[] {
     b.end();
     return b.samples;
   }
-  if (n < 3) return [];
-  const out: number[] = [pts[0], pts[1]];
+  // A loop has no use for repeated points: drop consecutive duplicates,
+  // including a last point that returns to the first.
+  const c: number[] = [];
   for (let i = 0; i < n; i++) {
-    const i0 = (i + n - 1) % n;
-    const i2 = (i + 1) % n;
-    const i3 = (i + 2) % n;
+    const x = pts[i * 2];
+    const y = pts[i * 2 + 1];
+    const m = c.length;
+    if (m > 0 && c[m - 2] === x && c[m - 1] === y) continue;
+    c.push(x, y);
+  }
+  while (c.length > 2 && c[c.length - 2] === c[0] && c[c.length - 1] === c[1]) c.length -= 2;
+  const k = c.length >> 1;
+  if (k < 3) return [];
+  const out: number[] = [c[0], c[1]];
+  for (let i = 0; i < k; i++) {
+    const i0 = (i + k - 1) % k;
+    const i2 = (i + 1) % k;
+    const i3 = (i + 2) % k;
     flattenSpan(
       out,
-      pts[i0 * 2],
-      pts[i0 * 2 + 1],
-      pts[i * 2],
-      pts[i * 2 + 1],
-      pts[i2 * 2],
-      pts[i2 * 2 + 1],
-      pts[i3 * 2],
-      pts[i3 * 2 + 1],
+      c[i0 * 2],
+      c[i0 * 2 + 1],
+      c[i * 2],
+      c[i * 2 + 1],
+      c[i2 * 2],
+      c[i2 * 2 + 1],
+      c[i3 * 2],
+      c[i3 * 2 + 1],
     );
   }
   // The loop ends where it began; drop the duplicated first point.

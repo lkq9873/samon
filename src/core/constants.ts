@@ -26,3 +26,32 @@ export const POINT_MARGIN = 1024;
 export const MAX_STONES = 24;
 export const MAX_UNDO_STEPS = 80;
 export const MAX_UNDO_BYTES = 96 * 1024 * 1024;
+
+/**
+ * Limits on an operation log. A log within all of them is guaranteed to
+ * decode from a link; `decodeOps` rejects anything beyond them.
+ */
+export const MAX_OPS = 4000;
+export const MAX_STROKES_PER_OP = 2000;
+export const MAX_POINTS_PER_STROKE = 6000;
+export const MAX_TOTAL_POINTS = 400_000;
+/** Stone placements a log may contain (edits and removals are bounded by MAX_OPS). */
+export const MAX_STONE_ADDS = MAX_STONES * 8;
+/** Largest encoded log, in bytes (also guards against decompression bombs). */
+export const MAX_DECODED_BYTES = 2 * 1024 * 1024;
+/**
+ * Stamping work a log may ask for, in cells swept: path length × tool width,
+ * summed over every stroke (see `measureOps`). Room for a couple of thousand
+ * long strokes — more than an afternoon of raking — yet small enough that
+ * rebuilding even a hostile link's garden takes seconds, not hours.
+ */
+export const MAX_WORK = 300e6;
+/**
+ * Work a single operation may ask for. An operation is at times carried out
+ * in one go (when redone, or to settle a `fresh` rake at the end of its
+ * replay), so this bounds the longest pause. The largest the app itself makes
+ * is one live stroke of MAX_STROKE_LENGTH with the widest rake: 16 million.
+ */
+export const MAX_OP_WORK = 20e6;
+/** Longest single live stroke, in units; points fed beyond it are ignored. */
+export const MAX_STROKE_LENGTH = 40_000;
