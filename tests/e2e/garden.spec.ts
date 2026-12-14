@@ -315,12 +315,13 @@ test('another garden sets your own aside, and it can be brought back', async ({ 
   const mine = await gardenState(page);
 
   await chooseFromMore(page, 'Still water');
-  await settle(page);
-  const other = await gardenState(page);
-  expect(other.sand).not.toBe(mine.sand);
-  await expect(page.getByRole('status')).toContainText('set aside');
+  // Said at once, with the way back offered, not when the raking is over.
+  const notice = page.getByRole('status');
+  await expect(notice).toContainText('set aside');
+  await expect.poll(async () => (await gardenState(page)).sand).not.toBe(mine.sand);
 
-  await page.getByRole('status').getByRole('button', { name: 'Undo' }).click();
+  // The offer can be taken while the other garden is still being raked.
+  await notice.getByRole('button', { name: 'Undo' }).click();
   await expect(page.getByRole('status')).toContainText('is back');
   await page.waitForFunction(() => window.__samon?.idle() === true);
   const back = await gardenState(page);

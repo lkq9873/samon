@@ -1,3 +1,5 @@
+import type { Page } from '@playwright/test';
+import { opsFromText, opsToTextSync } from '../../src/core/codec';
 import {
   chooseFromMore,
   drag,
@@ -12,6 +14,16 @@ import {
   toScreen,
   watchForProblems,
 } from './fixtures';
+
+/**
+ * The garden kept under `key`, in one spelling. The same garden is stored
+ * packed when there was time to pack it and plain when there was not, so it
+ * is gardens that are compared here, not the text they were written as.
+ */
+async function keptGarden(page: Page, key: string): Promise<string | null> {
+  const text = await stored(page, key);
+  return text === null ? null : opsToTextSync(await opsFromText(text));
+}
 
 const STROKE: [number, number][] = [
   [180, 640],
@@ -77,26 +89,32 @@ test('a shared garden does not replace your own until you rake it', async ({
   const mine = await gardenState(page);
   await page.reload();
   await settle(page);
-  const kept = await stored(page, 'samon.garden');
+  const kept = await keptGarden(page, 'samon.garden');
   expect(kept).not.toBeNull();
 
   // Visiting: the shared garden is on the sand, mine is untouched in storage.
   await followLink(page, link);
   expect((await gardenState(page)).sand).toBe(shared.sand);
-  expect(await stored(page, 'samon.garden')).toBe(kept);
+  expect(await keptGarden(page, 'samon.garden')).toBe(kept);
 
   // Leaving without raking: my garden is still there.
   await page.goto('./');
   await settle(page);
   expect((await gardenState(page)).sand).toBe(mine.sand);
 
-  // Raking the shared garden makes it mine, and sets the old one aside.
+  // The same goes for a link opened in a tab of its own, where the shared
+  // garden is the first one on the sand.
+  await page.goto('about:blank');
   await followLink(page, link);
+  expect((await gardenState(page)).sand).toBe(shared.sand);
+  expect(await keptGarden(page, 'samon.garden')).toBe(kept);
+
+  // Raking the shared garden makes it mine, and sets the old one aside.
   await drag(page, STROKE);
   await expect(page.getByRole('status')).toContainText('set aside');
-  expect(await stored(page, 'samon.backup')).toBe(kept);
+  expect(await keptGarden(page, 'samon.backup')).toBe(kept);
   await expect(page).toHaveURL(/\/$/);
-  await expect.poll(() => stored(page, 'samon.garden')).not.toBe(kept);
+  await expect.poll(() => keptGarden(page, 'samon.garden')).not.toBe(kept);
 
   await chooseFromMore(page, 'Bring back my previous garden');
   await expect(page.getByRole('status')).toContainText('is back');
@@ -114,6 +132,8 @@ test('a link that arrives in the middle of a stroke ends the stroke and opens', 
   await chooseFromMore(page, 'Still water');
   await settle(page);
   const mine = await gardenState(page);
+  // It is saved as it stands: the stroke to come is all that is not.
+  await page.waitForFunction(() => window.__samon?.saved() === true);
 
   // Half-way through a stroke the link is followed (from another window, say).
   const [x0, y0] = await toScreen(page, 300, 600);

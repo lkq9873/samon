@@ -296,10 +296,10 @@ export class App {
     });
     // Save when the page is hidden: the last moment a mobile browser guarantees.
     document.addEventListener('visibilitychange', () => {
-      if (document.visibilityState === 'hidden') this.saveSync();
+      if (document.visibilityState === 'hidden') this.leave();
       else if (this.applyHour(false)) this.requestFrame();
     });
-    window.addEventListener('pagehide', () => this.saveSync());
+    window.addEventListener('pagehide', () => this.leave());
     // Keep the light in step with the clock.
     window.setInterval(() => {
       if (this.settings.hour === null && this.applyHour(false)) {
@@ -390,24 +390,44 @@ export class App {
       this.overlay.draw(this.overlayScene());
     }
 
-    if (this.garden.revision !== this.seenRevision) {
-      this.seenRevision = this.garden.revision;
-      this.gardenChanged();
-    }
+    this.noticeChange();
     if (this.run) this.requestFrame();
   };
+
+  /**
+   * Take in a change to the garden. Every frame does this in passing; saving
+   * does it too, rather than wait for a frame that a page being hidden, or a
+   * garden being replaced, may never get.
+   */
+  private noticeChange(): void {
+    if (this.garden.revision === this.seenRevision) return;
+    this.seenRevision = this.garden.revision;
+    this.gardenChanged();
+  }
 
   private gardenChanged(): void {
     if (this.selected !== null && !this.garden.stoneById(this.selected)) this.selected = null;
     this.syncUi();
-    if (this.garden.isBusy || this.visiting) return;
+    // Before the first garden is on the sand there is nothing of the visitor's
+    // here to save, and while visiting, what is on the sand is not theirs.
+    if (!this.booted || this.visiting) return;
+    // Unsaved from here on, even while it cannot be saved yet (mid-stroke, mid-replay).
     this.unsaved = true;
+    this.saveLater();
+  }
+
+  private saveLater(): void {
     window.clearTimeout(this.saveTimer);
     this.saveTimer = window.setTimeout(() => void this.saveSoon(), 700);
   }
 
   private async saveSoon(): Promise<void> {
-    if (!this.unsaved || this.garden.isBusy || this.visiting) return;
+    if (!this.unsaved || this.visiting) return;
+    if (this.garden.isBusy) {
+      // In the middle of a stroke or a replay: look again when it may be over.
+      this.saveLater();
+      return;
+    }
     const revision = this.garden.revision;
     const ops = this.savable();
     if (!ops) return;
@@ -416,10 +436,22 @@ export class App {
     if (saveGardenText(text)) this.unsaved = false;
   }
 
+  /** Save on the spot, when there may be no later: the page is going, or the garden is. */
   private saveSync(): void {
+    // The next frame would take the latest change in, but it may never come.
+    this.noticeChange();
     if (!this.unsaved || this.garden.isBusy || this.visiting) return;
     const ops = this.savable();
     if (ops && saveGardenText(opsToTextSync(ops))) this.unsaved = false;
+  }
+
+  /**
+   * The page is being hidden, perhaps for good: whatever the pointer was
+   * doing ends here, so that it is part of what is saved.
+   */
+  private leave(): void {
+    this.endGesture();
+    this.saveSync();
   }
 
   /**
@@ -1195,6 +1227,8 @@ export class App {
       const ops = compactOps(this.garden.ops);
       if (ops.length === 0) return;
       this.select(null);
+      // Nothing can be saved while the garden is being raked again.
+      this.saveSync();
       const replay = this.garden.replay(ops);
       this.startRun(replay, { seconds: clamp(replay.total / 2600, 3, 24), banner: true });
     });
@@ -1348,6 +1382,7 @@ export class App {
       toScreen: (x, y) => worldToScreen(this.view, x, y),
       idle: () => this.booted && !this.run && this.pointer === null,
       visiting: () => this.visiting,
+      saved: () => !this.unsaved && this.garden.revision === this.seenRevision,
     };
   }
 }
@@ -1361,4 +1396,6 @@ export interface DebugHandle {
   idle(): boolean;
   /** True while the garden on the sand is one that was shared, not yet the visitor's own. */
   visiting(): boolean;
+  /** True if nothing about the visitor's own garden is waiting to be saved. */
+  saved(): boolean;
 }
